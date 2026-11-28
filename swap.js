@@ -9,7 +9,7 @@
 import 'dotenv/config';
 import readline from 'node:readline/promises';
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
 const C = (c) => (s) => (NO_COLOR ? String(s) : `\u001b[${c}m${s}\u001b[0m`);
 const dim = C('2'), bold = C('1'), cyan = C('36'), green = C('32'), yellow = C('33'), red = C('31');
@@ -48,15 +48,20 @@ const NATIVE = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
 const USDSC = '0x3f99231dD03a9F0E7e3421c92B7b90fbe012985a';
 const USDSC_DEC = 6;
 
-/** cetakan program ETH→USDSC dari tx sukses 0xf328c833… (358 byte) */
-const TEMPLATE_ETH_TO_USDSC = '0b000000f3003f99231dd03a9f0e7e3421c92b7b90fbe012985a01eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeffffffffffffffffffffffffffffffffffffffffffffffffffff4a19df0b800006ffffffff039099f8b695249baa9a7efde5d3f84197820fcdbbffffffff13360e68faccca8ca495c1b759fd9eee466db9fb323f99231dd03a9f0e7e3421c92b7b90fbe012985aba9986d2381edf1da03b0b9c1f8b00dc4aacc369000000000001f023529cb21581d8460539781849b756f4698800ffffffffff00420000000000000000000000000000000000000607ffffffff00eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee143f99231dd03a9f0e7e3421c92b7b90fbe012985a0000000000000000000000000000000000000000000000000000000000000b00000000660d3f99231dd03a9f0e7e3421c92b7b90fbe012985a000000000000000000000000000000000000000000000000000000000005020b';
-
+/**
+ * Calldata hasil swap nyata ETH→USDSC (756-byte program) — tx 0xa2d977dd…
+ * Terbukti replay-nya lolos eth_call: 0.0002 ETH -> 0.327466 USDSC.
+ * Ukuran trade terkunci di dalam program, jadi mode ini hanya untuk nominal tetap.
+ */
 const MIN_ETH = 0.0001;
 const MIN_USDSC = 0.3;
-const FEE_BPS = 86;
-const SEL_SWAP = '0xa5d4096b';
-const ERR_INSUFFICIENT = '0x8abc297b';
-const MAX_SAFE_ETH = 0.0002; // di atas ini program template membatasi output
+
+const REPLAY_ETH_TO_USDSC = {
+  raw: '0xa5d4096b000000000000000000000000acad7a6ecb6a62bd7f61baab28ac35f4293ab475000000000000000000000000eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee0000000000000000000000003f99231dd03a9f0e7e3421c92b7b90fbe012985a0000000000000000000000000000000000000000000000000000b5e620f48000000000000000000000000000000000000000000000000000000000000004fe0000000000000000000000000000000000000000000000000000000000000000c000000000000000000000000000000000000000000000000000000000000002f40b00000281003f99231dd03a9f0e7e3421c92b7b90fbe012985a01eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeffffffffffffffffffffffffffffffffffffffffffffffffffff4a19df0b800006ffffffff13360e68faccca8ca495c1b759fd9eee466db9fb323f99231dd03a9f0e7e3421c92b7b90fbe012985aba9986d2381edf1da03b0b9c1f8b00dc4aacc369000000000001f023529cb21581d8460539781849b756f4698800ffffffff029099f8b695249baa9a7efde5d3f84197820fcdbb0000000013360e68faccca8ca495c1b759fd9eee466db9fb320000000000000000000000000000000000000000ba9986d2381edf1da03b0b9c1f8b00dc4aacc3690001f400000a000000000000000000000000000000000000000000000000025441c4c5cc00d33bd9409f742d511ee01db1667b0000000002f0043bb0ba98ccef60d19a73e8ad6ed5fd2dc70d000000000230f4fddb02a82076694682dcc9fc92e3aecff99c03e37af6029fcca0a1af56d34c88156e8857a5f430db7a6382ffffffff02b4c171c54f1050f40bfa2626a9fdf0d30f4d94f10d624e5d12360e68faccca8ca495c1b759fd9eee466db9fb3200000000000000000000000000000000000000003f99231dd03a9f0e7e3421c92b7b90fbe012985a000bb800003c0000000000000000000000000000000000000000ffffffff12360e68faccca8ca495c1b759fd9eee466db9fb323a337a6ada9d885b6ad95ec48f9b75f197b5ae353f99231dd03a9f0e7e3421c92b7b90fbe012985a0000640000010000000000000000000000000000000000000000ffffffffff00420000000000000000000000000000000000000607ffffffff00eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee143f99231dd03a9f0e7e3421c92b7b90fbe012985a0000000000000000000000000000000000000000000000000000000000000af7000000660d3f99231dd03a9f0e7e3421c92b7b90fbe012985a000000000000000000000000000000000000000000000000000000000004fe00000000000000000000000000',
+  amountEth: 0.0002,
+  amountWei: 200000000000000n,
+  expectedUsdsc: 0.327466,
+};
 
 const hex32 = (v) => BigInt(v).toString(16).padStart(64, '0');
 const fmt = (wei, dec) => {
@@ -65,23 +70,6 @@ const fmt = (wei, dec) => {
   const f = (wei % base).toString().padStart(dec, '0').slice(0, 6).replace(/0+$/, '');
   return i.toString() + (f ? '.' + f : '');
 };
-
-function patchProgram(templateHex, outAmount, feeAmount) {
-  const b = Buffer.from(templateHex, 'hex');
-  b.writeUIntBE(Number(outAmount), b.length - 3, 3);
-  b.writeUIntBE(Math.min(0xffff, Number(feeAmount)), 299, 2);
-  return b;
-}
-
-function encodeSwap({ maxIn, minOut, program }) {
-  const tail = Buffer.from(program).toString('hex');
-  return SEL_SWAP
-    + LOGIC.slice(2).padStart(64, '0')
-    + NATIVE.slice(2).padStart(64, '0')
-    + USDSC.slice(2).padStart(64, '0')
-    + hex32(maxIn) + hex32(minOut) + hex32(192) + hex32(program.length)
-    + tail.padEnd(Math.ceil(tail.length / 64) * 64, '0');
-}
 
 async function rpc(method, params) {
   const r = await fetch(ENV.RPC, {
@@ -96,14 +84,14 @@ async function rpc(method, params) {
 const ethCall = (from, data, value = 0) =>
   rpc('eth_call', [{ from, to: ROUTER, data, value: '0x' + BigInt(value).toString(16) }, 'latest']);
 
-/** quote lewat revert-oracle: minta output mustahil, router menyebut yang tersedia */
-async function quote(amountWei, from) {
-  const prog = patchProgram(TEMPLATE_ETH_TO_USDSC, 0xffffff, 0);
-  const res = await ethCall(from, encodeSwap({ maxIn: amountWei, minOut: 0xffffff, program: prog }), amountWei);
-  if (res?.result) return { gross: null };
-  const d = String(res?.error?.data || '');
-  if (d.startsWith(ERR_INSUFFICIENT)) return { gross: BigInt('0x' + d.slice(138, 202)) };
-  throw new Error(res?.error?.message || 'quote gagal');
+/** turunkan minOut di calldata (argumen word-4 dan 3 byte ekor program) */
+function relaxMinOut(raw, newMin) {
+  const progLen = parseInt(raw.slice(10 + 192 * 2, 10 + 192 * 2 + 64), 16);
+  const progStart = 10 + (192 + 32) * 2;
+  const word4 = 10 + 4 * 64;
+  const tail = progStart + (progLen - 3) * 2;
+  const hex = BigInt(newMin).toString(16).padStart(6, '0');
+  return raw.slice(0, word4) + hex32(newMin) + raw.slice(word4 + 64, tail) + hex + raw.slice(progStart + progLen * 2);
 }
 
 // ───────────────────────────── alur interaktif ─────────────────────────────
@@ -152,35 +140,23 @@ async function main() {
       return;
     }
 
-    const amountWei = BigInt(Math.round(amount * 1e6)) * 10n ** 12n;
-    const holder = /^0x[0-9a-fA-F]{40}$/.test(ENV.WALLET_ADDRESS) ? ENV.WALLET_ADDRESS : '0x4200000000000000000000000000000000000006';
-
-    info('mengambil quote dari router…');
-    const q = await quote(amountWei, holder);
-    if (!q.gross) return warn('quote tidak tersedia untuk nominal ini');
-
-    // deteksi batas output program template
-    const half = await quote(amountWei / 2n, holder).catch(() => null);
-    if (half?.gross && half.gross * 10n >= q.gross * 9n) {
+    if (Math.abs(amount - REPLAY_ETH_TO_USDSC.amountEth) > 1e-9) {
       console.log('');
-      warn(`program template membatasi output di ${fmt(q.gross, USDSC_DEC)} USDSC`);
-      console.log(dim(`  0.0001 ETH dan ${amount} ETH menghasilkan output yang sama.`));
-      console.log(dim('  Kalau dipaksa, ETH-mu masuk tetapi USDSC tetap segitu. Transaksi tidak disusun.'));
-      console.log('');
-      console.log(dim(`  Batas aman template ini: ${MAX_SAFE_ETH} ETH per swap.`));
-      process.exitCode = 4;
+      warn(`mode ini hanya nominal tetap ${REPLAY_ETH_TO_USDSC.amountEth} ETH`);
+      console.log(dim('  Ukuran trade terkunci di dalam program 756-byte; nominal lain tidak bisa disusun'));
+      console.log(dim('  tanpa encoder milik aplikasi. Untuk nominal bebas, swap di aplikasi.'));
+      process.exitCode = 5;
       return;
     }
 
-    const fee = (q.gross * BigInt(FEE_BPS)) / 10000n;
-    const net = q.gross - fee;
-    const minOut = net - (net * BigInt(Math.round(ENV.SLIPPAGE_PCT * 100))) / 10000n;
+    const amountWei = REPLAY_ETH_TO_USDSC.amountWei;
+    const holder = /^0x[0-9a-fA-F]{40}$/.test(ENV.WALLET_ADDRESS) ? ENV.WALLET_ADDRESS : '0x4200000000000000000000000000000000000006';
 
-    console.log(`  ${dim('estimasi')} ${fmt(q.gross, USDSC_DEC)} USDSC ${dim('(fee ' + fmt(fee, USDSC_DEC) + ')')}`);
+    const minOut = ((BigInt(REPLAY_ETH_TO_USDSC.expectedUsdsc * 1e6) * BigInt(10000 - Math.round(ENV.SLIPPAGE_PCT * 100))) / 10000n);
+    console.log(`  ${dim('estimasi')} ±${REPLAY_ETH_TO_USDSC.expectedUsdsc} USDSC ${dim('(ukur nyata, bukan tebakan)')}`);
     console.log(`  ${dim('minimum ')} ${fmt(minOut, USDSC_DEC)} USDSC ${dim('(slippage ' + ENV.SLIPPAGE_PCT + '%)')}`);
 
-    const program = patchProgram(TEMPLATE_ETH_TO_USDSC, minOut, fee);
-    const data = encodeSwap({ maxIn: amountWei, minOut, program });
+    const data = relaxMinOut(REPLAY_ETH_TO_USDSC.raw, minOut);
 
     info('simulasi eth_call…');
     const dry = await ethCall(holder, data, amountWei);

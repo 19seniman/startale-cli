@@ -121,7 +121,8 @@ Batas yang perlu diketahui:
 |---|---|
 | minimal ETH | `0.0001` |
 | minimal USDSC | `0.3` |
-| batas aman ETH per swap | `0.0002` (di atas itu program template membatasi output) |
+| nominal ETH | **tetap 0.0002 ETH** (ukuran trade terkunci di program 756-byte) |
+| hasil per swap | ±0.3275 USDSC (terukur dari tx nyata, bukan estimasi) |
 | USDSC → ETH | belum bisa dari Node (izin Permit2 sekali pakai) |
 
 Tanpa `PRIVATE_KEY`, script hanya menyiapkan + quote + simulasi, tidak mengirim.
