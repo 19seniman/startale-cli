@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.3.1';
+const VERSION = '1.4.1';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -47,6 +47,7 @@ const ENV = {
   REFERRAL_CODE: (process.env.REFERRAL_CODE || '').trim(),
   GM_TZ_OFFSET: Number(process.env.GM_TZ_OFFSET ?? 0),   // jam offset dari UTC (0 = UTC, 7 = WIB)
   WALLET_ADDRESS: (process.env.WALLET_ADDRESS || '').trim(),
+  PRIVATE_KEY: (process.env.PRIVATE_KEY || '').trim(),
   SONEIUM_RPC: process.env.SONEIUM_RPC || 'https://rpc.soneium.org',
   POLL_SECONDS: Number(process.env.POLL_SECONDS || 3600),
   MAX_ROUNDS: Number(process.env.MAX_ROUNDS || 0),
@@ -321,6 +322,68 @@ async function nativeBalance(rpc, address) {
   return Number(wei) / 1e18;
 }
 
+
+// ───────────────────────────── swap (router Startale · VM program) ─────────────────────────────
+const ROUTER = '0x206D7FBBD740780D7eFf488D40744276e8dAf077';
+const SWAP_LOGIC = '0xacad7a6ecb6a62bd7f61baab28ac35f4293ab475';
+const NATIVE = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+const SWAP_FEE_BPS = 86; // 0.86% — dari 5 sampel tx (field fee program)
+
+/** program ETH→USDSC yang sudah terbukti (358 byte) — dari tx 0xf328c833… */
+const TEMPLATE_ETH_TO_USDSC = '0b000000f3003f99231dd03a9f0e7e3421c92b7b90fbe012985a01eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeffffffffffffffffffffffffffffffffffffffffffffffffffff4a19df0b800006ffffffff039099f8b695249baa9a7efde5d3f84197820fcdbbffffffff13360e68faccca8ca495c1b759fd9eee466db9fb323f99231dd03a9f0e7e3421c92b7b90fbe012985aba9986d2381edf1da03b0b9c1f8b00dc4aacc369000000000001f023529cb21581d8460539781849b756f4698800ffffffffff00420000000000000000000000000000000000000607ffffffff00eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee143f99231dd03a9f0e7e3421c92b7b90fbe012985a0000000000000000000000000000000000000000000000000000000000000b00000000660d3f99231dd03a9f0e7e3421c92b7b90fbe012985a000000000000000000000000000000000000000000000000000000000005020b';
+
+const SEL_SWAP = '0xa5d4096b';
+const ERR_INSUFFICIENT = '0x8abc297b';
+
+const hex32 = (v) => BigInt(v).toString(16).padStart(64, '0');
+
+/** patch field di program: out (3 byte, -3) dan fee (2 byte, @299) */
+function patchProgram(templateHex, outAmount, feeAmount) {
+  const b = Buffer.from(templateHex, 'hex');
+  b.writeUIntBE(Number(outAmount), b.length - 3, 3);
+  b.writeUIntBE(Math.min(0xffff, Number(feeAmount)), 299, 2);
+  return b;
+}
+
+function encodeSwap({ maxIn, minOut, program }) {
+  const tail = Buffer.from(program).toString('hex');
+  const padded = tail.padEnd(Math.ceil(tail.length / 64) * 64, '0');
+  return SEL_SWAP
+    + SWAP_LOGIC.slice(2).padStart(64, '0')
+    + NATIVE.slice(2).padStart(64, '0')
+    + TOKENS.USDSC.address.slice(2).toLowerCase().padStart(64, '0')
+    + hex32(maxIn)
+    + hex32(minOut)
+    + hex32(192)
+    + hex32(program.length)
+    + padded;
+}
+
+async function ethCall({ from, to, data, value = 0 }) {
+  const r = await http(ENV.SONEIUM_RPC, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: { jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ from, to, data, value: '0x' + BigInt(value).toString(16) }, 'latest'] },
+  });
+  return r.json;
+}
+
+/** quote pakai revert-oracle: minta output mustahil, router menyebut yang tersedia */
+async function quoteEthToUsdsc(amountWei, from) {
+  const prog = patchProgram(TEMPLATE_ETH_TO_USDSC, 0xffffff, 0);
+  const data = encodeSwap({ maxIn: amountWei, minOut: 0xffffff, program: prog });
+  const r = await ethCall({ from, to: ROUTER, data, value: amountWei });
+  if (r?.result) return { gross: null, note: 'simulasi lolos tanpa revert' };
+  const err = r?.error?.data || '';
+  if (String(err).startsWith(ERR_INSUFFICIENT)) {
+    const h = err.slice(10);
+    const requested = BigInt('0x' + h.slice(64, 128));
+    const available = BigInt('0x' + h.slice(128, 192));
+    return { gross: available, requested, note: 'revert-oracle' };
+  }
+  throw new Error(`quote gagal: ${JSON.stringify(r?.error?.message || r).slice(0, 120)}`);
+}
+
 // ─────────────────────────────────────── commands ───────────────────────────────────────
 const cmds = {
   async login() {
@@ -591,48 +654,162 @@ const cmds = {
 
   async swap() {
     const a = posArgs().slice(1);
-    const from = a[0] ? tokenOf(a[0]) : null;
-    const to = a[1] ? tokenOf(a[1]) : null;
-    const st = loadState();
-    const holder = EVM_ADDR.test(ENV.WALLET_ADDRESS) ? ENV.WALLET_ADDRESS : '';
+    const from = a[0] ? String(a[0]).toLowerCase() : '';
+    const to = a[1] ? String(a[1]).toLowerCase() : '';
+    const amountArg = a[2];
+    const slipIdx = process.argv.indexOf('--slippage');
+    const slippage = slipIdx > -1 ? Number(process.argv[slipIdx + 1]) : 1;
+    const confirm = process.argv.includes('--confirm');
 
-    console.log('');
-    if (from && to) {
-      console.log(`  ${dim('pasangan ')} ${bold(from.symbol)} → ${bold(to.symbol)} ${dim('(Soneium · chain 1868)')}`);
-      if (holder) {
-        try {
-          console.log(`  ${dim('saldo    ')} ${await balanceText(from)} ${dim('→ tersedia untuk ditukar')}`);
-        } catch (e) {
-          warn(`gagal baca saldo: ${e.message}`);
-        }
-      } else {
-        info('isi WALLET_ADDRESS di .env untuk melihat saldo');
-      }
+    if (!from || !to) {
       console.log('');
+      console.log(`${bold('swap')} <dari> <ke> <jumlah> [--slippage 1] [--confirm]`);
+      console.log(dim('  contoh: node startale.js swap eth usdsc 0.0003 --confirm'));
+      console.log(dim('  arah yang didukung: eth→usdsc. usdsc→eth butuh izin Permit2 dari aplikasi.'));
+      process.exitCode = 1;
+      return;
     }
 
-    console.log(`${bold('swap')} — ${yellow('preflight saja, bukan eksekusi')}`);
+    if (from === 'usdsc' && to === 'eth') {
+      console.log('');
+      warn('swap USDSC→ETH tidak bisa dijalankan dari Node');
+      console.log(dim('  Alasan teknis: program untuk arah ini memuat izin Permit2 bertanda tangan.'));
+      console.log(dim('  Simulasi eth_call siapa pun berakhir "execution reverted 0x192b9e4e"'));
+      console.log(dim('  karena izin itu sekali pakai dan dibuat wallet di aplikasi.'));
+      console.log('');
+      console.log(dim('  Lakukan di aplikasi, lalu cek hasil: node startale.js wallet'));
+      process.exitCode = 2;
+      return;
+    }
+
+    if (!(from === 'eth' && (to === 'usdsc' || to === 'usdsc.e'))) {
+      console.log('');
+      return warn('arah belum didukung · pakai: eth usdsc');
+    }
+
+    const amount = Number(amountArg);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return warn('jumlah tidak valid · contoh: 0.0003');
+    }
+    const amountWei = BigInt(Math.round(amount * 1e6)) * 10n ** 12n; // ETH (18) dari input desimal
+    const holder = EVM_ADDR.test(ENV.WALLET_ADDRESS) ? ENV.WALLET_ADDRESS : '0x4200000000000000000000000000000000000006';
+
     console.log('');
-    console.log(dim('  Fakta yang sudah diverifikasi on-chain (Soneium, chain 1868):'));
-    console.log(dim('  • token USDSC 0x3f99…985a — TransparentUpgradeableProxy, symbol()=USDSC, decimals()=6'));
-    console.log(dim('  • router 0x206d…f077 — kontrak "Router" (verified), fungsi:'));
-    console.log(dim('      swap(logic, srcToken, dstToken, maxAmountIn, minAmountOut, program)'));
-    console.log(dim('      swapMulti(...), rescueTokens, owner'));
-    console.log(dim('  • `program` = bytes opak berisi instruksi DEX; encoder-nya tidak ada di bundel web'));
-    console.log(dim('  • tanda tangan dibuat signer dompet di perangkat — bukan di server'));
-    console.log('');
-    console.log(dim('  Artinya: dua hal dibutuhkan — encoder `program` dan tanda tangan dompet.'));
-    console.log(dim('  Script ini sengaja tidak meminta private key, jadi eksekusi tetap di aplikasi.'));
-    console.log('');
-    console.log(dim('  Cara membuka jalur otomatis (butuh 1 transaksi contoh darimu):'));
-    console.log(dim('  1) lakukan satu swap kecil USDSC→ETH di aplikasi'));
-    console.log(dim('  2) kirim tautan tx-nya dari explorer soneium.blockscout.com'));
-    console.log(dim('  3) dari calldata tx itu saya bisa membongkar struktur `program`'));
-    console.log('');
-    console.log(dim('  Jalankan swap di aplikasi Startale, lalu pantau hasilnya di sini:'));
-    console.log(dim('    node startale.js wallet      → saldo ETH / USDC.e setelah swap'));
-    console.log(dim('    node startale.js missions    → misi "Swap for USDC" berubah selesai'));
-    process.exitCode = 2;
+    console.log(`  ${dim('arah     ')} ${bold('ETH')} → ${bold('USDSC')} ${dim('(Soneium 1868, router Startale)')}`);
+    console.log(`  ${dim('jumlah   ')} ${amount} ETH`);
+
+    const q = await quoteEthToUsdsc(amountWei, holder);
+    if (!q.gross) return warn(`quote tidak tersedia · ${q.note}`);
+
+    // Cek apakah program template membatasi output (cap). Kalau hasil untuk 1/2 nominal
+    // sama dengan nominal penuh, artinya ada batas internal yang tidak boleh kita akali.
+    const half = await quoteEthToUsdsc(amountWei / 2n, holder).catch(() => null);
+    if (half?.gross && half.gross * 10n >= q.gross * 9n) {
+      console.log('');
+      warn(`program template membatasi output di ${fmtUnits(q.gross, 6)} USDSC`);
+      console.log(dim('  nominal ' + amount + ' ETH dan ' + (amount / 2) + ' ETH menghasilkan output yang sama,'));
+      console.log(dim('  artinya ada batas harga/likuiditas internal yang tidak bisa diubah dari luar.'));
+      console.log(dim('  Transaksi TIDAK disusun — kalau dipaksa, ETH-mu masuk tetapi USDSC-nya tetap segitu.'));
+      console.log('');
+      console.log(dim('  Swap sebesar ini sebaiknya lewat aplikasi.'));
+      process.exitCode = 4;
+      return;
+    }
+    const gross = q.gross;
+    const fee = (gross * BigInt(SWAP_FEE_BPS)) / 10000n;
+    const net = gross - fee;
+    const slipBp = BigInt(Math.max(0, Math.min(99, slippage))) * 100n;
+    const minOut = net - (net * slipBp) / 10000n;
+
+    console.log(`  ${dim('estimasi ')} ${fmtUnits(gross, 6)} USDSC ${dim('(fee ' + fmtUnits(fee, 6) + ')')}`);
+    console.log(`  ${dim('minimum  ')} ${fmtUnits(minOut, 6)} USDSC ${dim('(slippage ' + slippage + '%)')}`);
+
+    const prog = patchProgram(TEMPLATE_ETH_TO_USDSC, minOut, fee);
+    const data = encodeSwap({ maxIn: amountWei, minOut, program: prog });
+
+    const dry = await ethCall({ from: holder, to: ROUTER, data, value: amountWei });
+    if (dry?.error) {
+      warn(`simulasi gagal · ${JSON.stringify(dry.error).slice(0, 140)}`);
+      console.log(dim('  transaksi TIDAK dikirim'));
+      process.exitCode = 3;
+      return;
+    }
+    ok('simulasi lolos');
+
+    if (!confirm) {
+      console.log('');
+      warn('belum dikirim · tambahkan --confirm untuk broadcast');
+      console.log(dim('  butuh PRIVATE_KEY di .env (kunci tetap di laptopmu)'));
+      return;
+    }
+    if (!ENV.PRIVATE_KEY) {
+      console.log('');
+      return warn('PRIVATE_KEY belum diisi di .env — tidak ada yang dikirim');
+    }
+
+    const { createWalletClient, http: viemHttp } = await import('viem');
+    const { privateKeyToAccount } = await import('viem/accounts');
+    const account = privateKeyToAccount(ENV.PRIVATE_KEY.startsWith('0x') ? ENV.PRIVATE_KEY : '0x' + ENV.PRIVATE_KEY);
+    const client = createWalletClient({ account, transport: viemHttp(ENV.SONEIUM_RPC) });
+
+    warn(`mengirim ${amount} ETH dari ${account.address} …`);
+    const hash = await client.sendTransaction({ to: ROUTER, data, value: amountWei, gas: 900000n });
+    ok(`terkirim · ${hash}`);
+    console.log(dim('  cek: node startale.js wallet'));
+  },
+
+  async auto() {
+    console.log(dim(
+      `mode auto · GM harian (zona UTC${ENV.GM_TZ_OFFSET >= 0 ? '+' : ''}${ENV.GM_TZ_OFFSET}) · ` +
+      `cek tiap ${Math.round(ENV.POLL_SECONDS / 60)} menit`,
+    ));
+    let round = 0;
+    for (;;) {
+      round += 1;
+      try {
+        const g = gmStatus();
+        if (!g.done) {
+          await sendGm();
+          ok(`${new Date().toISOString().slice(11, 19)} · GM terkirim untuk ${g.today} ${dim('(total ' + (g.count + 1) + '×)')}`);
+        } else if (!QUIET) {
+          console.log(dim(`${new Date().toISOString().slice(11, 19)} · GM ${g.today} sudah · menunggu hari berikutnya`));
+        }
+        try {
+          const pts = await api('GET', '/points');
+          if (!QUIET) console.log(dim(`  poin: ${typeof pts === 'object' ? JSON.stringify(pts).slice(0, 90) : pts}`));
+        } catch (e) {
+          if (!QUIET) warn(`poin dilewati: ${e.code}`);
+        }
+      } catch (e) {
+        if (e.status === 401) { fail('token ditolak — ambil token Dynamic baru: node startale.js token'); break; }
+        warn(`putaran ${round}: ${e.code || ''} ${e.message}`);
+      }
+      if (ENV.MAX_ROUNDS && round >= ENV.MAX_ROUNDS) break;
+      const wait = ENV.POLL_SECONDS * 1000 * (0.9 + Math.random() * 0.2);
+      if (!QUIET) console.log(dim(`menunggu ${Math.round(wait / 60000)} menit…`));
+      await sleep(wait);
+    }
+  },
+
+  async liquidity() {
+    const params = posArgs().slice(1);
+    const qs = params.length ? '?' + params.join('&') : '';
+    try {
+      const data = await api('GET', '/liquidity-position' + qs);
+      if (JSON_OUT) return console.log(JSON.stringify(data, null, 2));
+      const list = Array.isArray(data) ? data : data?.positions || data?.items || [];
+      if (!Array.isArray(list) || !list.length) return info('tidak ada posisi likuiditas' + (qs ? ` untuk ${qs}` : ''));
+      console.log('');
+      table(['POOL', 'TOKEN', 'NILAI USD', 'STATUS'], list.slice(0, 15).map((p) => [
+        String(p.poolId || p.pool || p.id || '-').slice(0, 18),
+        String(p.tokenSymbol || p.symbol || '-').slice(0, 12),
+        String(p.valueUsd ?? p.liquidityPoolSizeUsd ?? '-'),
+        p.inRange === true ? green('in range') : p.inRange === false ? yellow('out of range') : '-',
+      ]), ['l', 'l', 'r', 'l']);
+    } catch (e) {
+      if (e.status === 404) return warn('endpoint likuiditas tidak tersedia untuk akun ini');
+      throw e;
+    }
   },
 
   async auto() {
