@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -141,11 +141,21 @@ async function otpInit(email) {
 }
 
 async function otpAuthenticate(email, code) {
-  const r = await http(`${ENV.PRIVY_URL}/passwordless/authenticate`, {
-    method: 'POST',
-    headers: privyHeaders(),
-    body: { email, code, mode: 'login-or-signup' },
-  });
+  const attempt = async (body) => {
+    const r = await http(`${ENV.PRIVY_URL}/passwordless/authenticate`, {
+      method: 'POST',
+      headers: privyHeaders(),
+      body,
+    });
+    return r;
+  };
+
+  // enum Privy: 'no-signup' | 'login-or-sign-up' (bukan 'login-or-signup').
+  // Kalau enum-nya berubah lagi, ulangi sekali tanpa `mode`.
+  let r = await attempt({ email, code, mode: 'login-or-sign-up' });
+  if (r.status === 400 && /`mode`/.test(String(r.text))) {
+    r = await attempt({ email, code });
+  }
   if (r.status !== 200) {
     throw new ApiError(r.status, r.json?.code || r.json?.error || 'otp_verify_failed', r.json || r.text);
   }
