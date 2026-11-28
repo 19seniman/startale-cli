@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.2.2';
+const VERSION = '1.2.3';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -387,12 +387,45 @@ const cmds = {
   async points() {
     const data = await api('GET', '/points');
     if (JSON_OUT) return console.log(JSON.stringify(data, null, 2));
+
+    // bentuk respons bisa: array objek, {points: [...]}, atau angka
+    let list = null;
+    let scalar = null;
+    if (Array.isArray(data)) list = data;
+    else if (data && typeof data === 'object') {
+      const arr = Object.values(data).find((v) => Array.isArray(v));
+      if (arr) list = arr;
+      else scalar = data;
+    }
+
     console.log('');
-    if (typeof data === 'object' && data !== null && 'points' in data) {
-      console.log(`  ${dim('poin total')} ${bold(data.points)}`);
+    if (typeof data === 'number' || typeof data === 'string') {
+      console.log(`  ${dim('poin total')} ${bold(data)}`);
       return;
     }
-    render(data);
+
+    if (list && list.length) {
+      const sample = list[0];
+      if (typeof sample === 'object' && sample !== null) {
+        // ambil maksimal 5 kolom skalar pertama, prioritaskan yang mirip angka
+        const keys = Object.keys(sample).filter((k) => typeof sample[k] !== 'object').slice(0, 5);
+        table(keys.map((k) => k.toUpperCase()), list.slice(0, 20).map((it) => keys.map((k) => String(it[k] ?? '-'))), keys.map((k) => (typeof sample[k] === 'number' ? 'r' : 'l')));
+        const numKey = keys.find((k) => typeof sample[k] === 'number');
+        if (numKey) {
+          const total = list.reduce((a, it) => a + (Number(it[numKey]) || 0), 0);
+          console.log(`\n  ${dim('total ' + numKey)} ${bold(total)} ${dim('dari ' + list.length + ' entri')}`);
+        }
+      } else {
+        console.log(list.join('\n'));
+      }
+      return;
+    }
+
+    if (scalar) {
+      const rows = Object.entries(scalar).filter(([, v]) => typeof v !== 'object').map(([k, v]) => [k, String(v)]);
+      if (rows.length) return table(['FIELD', 'NILAI'], rows, ['l', 'r']);
+    }
+    console.log(dim(JSON.stringify(data).slice(0, 300)));
   },
 
   async missions() {
