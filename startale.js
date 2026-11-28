@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.2.3';
+const VERSION = '1.2.4';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -388,44 +388,51 @@ const cmds = {
     const data = await api('GET', '/points');
     if (JSON_OUT) return console.log(JSON.stringify(data, null, 2));
 
-    // bentuk respons bisa: array objek, {points: [...]}, atau angka
-    let list = null;
-    let scalar = null;
-    if (Array.isArray(data)) list = data;
-    else if (data && typeof data === 'object') {
-      const arr = Object.values(data).find((v) => Array.isArray(v));
-      if (arr) list = arr;
-      else scalar = data;
+    const list = Array.isArray(data) ? data : (data && typeof data === 'object'
+      ? Object.values(data).find((v) => Array.isArray(v)) || null
+      : null);
+
+    if (typeof data === 'number') {
+      console.log('');
+      console.log(`  ${dim('poin')} ${bold(data)}`);
+      return;
     }
+
+    if (!list || !list.length) {
+      console.log('');
+      return render(data);
+    }
+
+    // ledger poin: {id, type, causeVerbose, amount, createdAt}
+    const isLedger = list.some((it) => it && typeof it === 'object' && 'amount' in it);
+    if (!isLedger) {
+      console.log('');
+      const keys = Object.keys(list[0]).filter((k) => typeof list[0][k] !== 'object').slice(0, 5);
+      table(keys.map((k) => k.toUpperCase()), list.slice(0, 20).map((it) => keys.map((k) => String(it[k] ?? '-'))), keys.map((k) => (typeof list[0][k] === 'number' ? 'r' : 'l')));
+      return;
+    }
+
+    const total = list.reduce((a, it) => a + (Number(it.amount) || 0), 0);
+    console.log('');
+    console.log(`  ${dim('total poin')} ${bold(total)} ${dim('· ' + list.length + ' entri')}`);
+
+    // ringkasan per sumber
+    const bySource = new Map();
+    for (const it of list) {
+      const key = String(it.causeVerbose || it.type || 'lain');
+      bySource.set(key, (bySource.get(key) || 0) + (Number(it.amount) || 0));
+    }
+    const top = [...bySource.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
+    console.log('');
+    table(['SUMBER', 'POIN'], top.map(([k, v]) => [String(k).slice(0, 40), v]), ['l', 'r']);
 
     console.log('');
-    if (typeof data === 'number' || typeof data === 'string') {
-      console.log(`  ${dim('poin total')} ${bold(data)}`);
-      return;
-    }
-
-    if (list && list.length) {
-      const sample = list[0];
-      if (typeof sample === 'object' && sample !== null) {
-        // ambil maksimal 5 kolom skalar pertama, prioritaskan yang mirip angka
-        const keys = Object.keys(sample).filter((k) => typeof sample[k] !== 'object').slice(0, 5);
-        table(keys.map((k) => k.toUpperCase()), list.slice(0, 20).map((it) => keys.map((k) => String(it[k] ?? '-'))), keys.map((k) => (typeof sample[k] === 'number' ? 'r' : 'l')));
-        const numKey = keys.find((k) => typeof sample[k] === 'number');
-        if (numKey) {
-          const total = list.reduce((a, it) => a + (Number(it[numKey]) || 0), 0);
-          console.log(`\n  ${dim('total ' + numKey)} ${bold(total)} ${dim('dari ' + list.length + ' entri')}`);
-        }
-      } else {
-        console.log(list.join('\n'));
-      }
-      return;
-    }
-
-    if (scalar) {
-      const rows = Object.entries(scalar).filter(([, v]) => typeof v !== 'object').map(([k, v]) => [k, String(v)]);
-      if (rows.length) return table(['FIELD', 'NILAI'], rows, ['l', 'r']);
-    }
-    console.log(dim(JSON.stringify(data).slice(0, 300)));
+    table(['TANGGAL', 'JENIS', 'KETERANGAN', 'POIN'], list.slice(0, 15).map((it) => [
+      String(it.createdAt || '').slice(0, 10),
+      String(it.type || '-').slice(0, 10),
+      String(it.causeVerbose || '-').slice(0, 34),
+      (Number(it.amount) > 0 ? '+' : '') + (Number(it.amount) || 0),
+    ]), ['l', 'l', 'l', 'r']);
   },
 
   async missions() {
