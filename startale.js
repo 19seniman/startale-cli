@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -117,6 +117,17 @@ function jwtPayload(token) {
     return JSON.parse(Buffer.from(part, 'base64url').toString('utf8'));
   } catch { return null; }
 }
+
+function tokenKind(token) {
+  const p = jwtPayload(token);
+  if (!p) return 'unknown';
+  const iss = String(p.iss || '');
+  if (iss.includes('privy')) return 'privy';
+  if (iss.includes('dynamic')) return 'dynamic';
+  return 'unknown';
+}
+
+const activeToken = () => loadState().token || ENV.TOKEN || '';
 
 function tokenDaysLeft(token) {
   const p = jwtPayload(token);
@@ -273,12 +284,14 @@ const cmds = {
       if (!code) return warn('kode kosong');
 
       const res = await otpAuthenticate(email, code);
+      // token Privy TIDAK disimpan sebagai token aktif: backend Startale menolaknya.
+      // Disimpan terpisah supaya tidak menimpa token Dynamic yang sudah bekerja.
       saveState({
         email,
-        token: res.token,
+        privyToken: res.token,
         refreshToken: res.refresh_token,
-        tokenKind: 'privy',
         privyUserId: res.user?.id,
+        privySavedAt: new Date().toISOString(),
       });
       ok(`login berhasil · privy user ${dim(String(res.user?.id || '-').slice(0, 12))}`);
       console.log('');
@@ -292,6 +305,11 @@ const cmds = {
         console.log(dim('  node startale.js token <ACCESS_TOKEN_DYNAMIC>'));
       }
       printEnv();
+      console.log('');
+      warn('token Privy di atas TIDAK dipakai backend Startale (hanya bukti email).');
+      console.log(dim('  Yang perlu disimpan adalah token Dynamic:'));
+      console.log(dim('  F12 → Network → filter "api-app" → klik request → Headers → authorization: Bearer eyJ…'));
+      console.log(dim('  lalu: node startale.js token'));
     } finally {
       rl.close();
     }
@@ -344,8 +362,7 @@ const cmds = {
   },
 
   async verify() {
-    const st = loadState();
-    const token = st.token || ENV.TOKEN;
+    const token = activeToken();
     if (!token) return warn('belum ada token');
     const probe = await probeBackend(token);
     if (probe.status === 200) {
@@ -587,8 +604,11 @@ function printEnv() {
   console.log(bold('siap tempel ke .env'));
   console.log(dim('─'.repeat(46)));
   if (st.email) console.log(`EMAIL=${st.email}`);
-  if (st.token) console.log(`TOKEN=${st.token}`);
-  if (st.refreshToken) console.log(`REFRESH_TOKEN=${st.refreshToken}`);
+  if (st.token) {
+    const kind = tokenKind(st.token);
+    console.log(`TOKEN=${st.token}`);
+    if (kind === 'privy') console.log(dim('# PERINGATAN: ini token Privy — backend akan menolaknya'));
+  }
   console.log(dim('─'.repeat(46)));
 }
 
@@ -627,11 +647,27 @@ async function main() {
     process.exitCode = 1;
     return;
   }
-  const needsAuth = ['points', 'missions', 'gm', 'auto', 'liquidity', 'referral'];
-  if (needsAuth.includes(cmd) && !(loadState().token || ENV.TOKEN)) {
-    warn('belum ada token — ambil token Dynamic dari browser lalu: node startale.js token');
-    process.exitCode = 1;
-    return;
+  const needsAuth = ['points', 'missions', 'gm', 'auto', 'liquidity', 'referral', 'verify'];
+  if (needsAuth.includes(cmd)) {
+    const tok = activeToken();
+    if (!tok) {
+      const st = loadState();
+      if (st.privyToken) {
+        warn('yang tersimpan hanya token Privy — backend Startale menolaknya');
+      } else {
+        warn('belum ada token');
+      }
+      console.log(dim('  ambil token Dynamic: F12 → Network → filter "api-app" → Headers → authorization: Bearer eyJ…'));
+      console.log(dim('  lalu: node startale.js token'));
+      process.exitCode = 1;
+      return;
+    }
+    if (tokenKind(tok) === 'privy' && !process.argv.includes('--force')) {
+      warn('token aktif kamu masih token Privy — server akan menjawab "Could not extract claims from token!"');
+      console.log(dim('  ganti dengan token Dynamic: node startale.js token'));
+      process.exitCode = 1;
+      return;
+    }
   }
 
   await fn();
