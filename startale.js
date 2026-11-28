@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.2.4';
+const VERSION = '1.3.0';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -252,6 +252,45 @@ async function sendGm() {
 
 // ─────────────────────────────────────── wallet (tanpa private key) ───────────────────────────────────────
 const EVM_ADDR = /^0x[0-9a-fA-F]{40}$/;
+
+/** token Soneium — alamat & decimals sudah diverifikasi lewat eth_call (symbol/decimals) */
+const TOKENS = {
+  'USDC':   { address: '0xbA9986D2381edf1DA03B0B9c1f8b00dc4AacC369', symbol: 'USDC.e', decimals: 6 },
+  'USDC.E': { address: '0xbA9986D2381edf1DA03B0B9c1f8b00dc4AacC369', symbol: 'USDC.e', decimals: 6 },
+  'WETH':   { address: '0x4200000000000000000000000000000000000006', symbol: 'WETH', decimals: 18 },
+  'ETH':    { native: true, symbol: 'ETH', decimals: 18 },
+};
+
+async function balanceText(tok) {
+  if (!EVM_ADDR.test(ENV.WALLET_ADDRESS)) return '-';
+  if (tok.native) {
+    const bal = await nativeBalance(ENV.SONEIUM_RPC, ENV.WALLET_ADDRESS);
+    return `${bal.toFixed(6)} ${tok.symbol}`;
+  }
+  const wei = await erc20Balance(ENV.SONEIUM_RPC, tok.address, ENV.WALLET_ADDRESS);
+  return `${fmtUnits(wei, tok.decimals)} ${tok.symbol}`;
+}
+
+const tokenOf = (sym) => TOKENS[String(sym || '').toUpperCase().replace('.', '.')] || null;
+
+async function erc20Balance(rpc, token, holder) {
+  const data = '0x70a08231' + holder.toLowerCase().replace(/^0x/, '').padStart(64, '0');
+  const r = await http(rpc, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: { jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to: token, data }, 'latest'] },
+  });
+  const hex = r.json?.result;
+  if (!hex || hex === '0x') return 0n;
+  return BigInt(hex);
+}
+
+const fmtUnits = (wei, decimals) => {
+  const base = 10n ** BigInt(decimals);
+  const i = wei / base;
+  const f = (wei % base).toString().padStart(decimals, '0').slice(0, 4).replace(/0+$/, '');
+  return i.toString() + (f ? '.' + f : '');
+};
 
 /** cari alamat EVM di mana pun dalam payload */
 function deepAddress(obj, depth = 0) {
@@ -550,20 +589,96 @@ const cmds = {
   },
 
   async swap() {
+    const a = posArgs().slice(1);
+    const from = a[0] ? tokenOf(a[0]) : null;
+    const to = a[1] ? tokenOf(a[1]) : null;
+    const st = loadState();
+    const holder = EVM_ADDR.test(ENV.WALLET_ADDRESS) ? ENV.WALLET_ADDRESS : '';
+
     console.log('');
-    console.log(`${bold('swap')} — ${yellow('tidak bisa dieksekusi dari script')}`);
+    if (from && to) {
+      console.log(`  ${dim('pasangan ')} ${bold(from.symbol)} → ${bold(to.symbol)} ${dim('(Soneium · chain 1868)')}`);
+      if (holder) {
+        try {
+          console.log(`  ${dim('saldo    ')} ${await balanceText(from)} ${dim('→ tersedia untuk ditukar')}`);
+        } catch (e) {
+          warn(`gagal baca saldo: ${e.message}`);
+        }
+      } else {
+        info('isi WALLET_ADDRESS di .env untuk melihat saldo');
+      }
+      console.log('');
+    }
+
+    console.log(`${bold('swap')} — ${yellow('preflight saja, bukan eksekusi')}`);
     console.log('');
-    console.log(dim('  Alasan:'));
-    console.log(dim('  • server Startale tidak punya endpoint swap; pertukaran terjadi on-chain'));
-    console.log(dim('  • rute memakai Uniswap v4 (poolManager + Universal Router)'));
-    console.log(dim('  • tanda tangan dibuat signer embedded wallet di aplikasi — bukan di server'));
+    console.log(dim('  Yang sudah terbukti dari pembongkaran bundel:'));
+    console.log(dim('  • tidak ada endpoint swap di api-app.startale.com'));
+    console.log(dim('  • rutenya on-chain: Uniswap v4 (V4Quoter, UniversalRouter, Permit2, PositionManager)'));
+    console.log(dim('  • tanda tangan dibuat signer dompet di perangkat — bukan di server'));
+    console.log(dim('  • agregator publik (KyberSwap, Odos, ParaSwap, OpenOcean) tidak mendukung chain 1868'));
     console.log('');
-    console.log(dim('  Yang bisa dibantu script:'));
-    console.log(dim('  • node startale.js liquidity   → posisi likuiditas (read-only)'));
-    console.log(dim('  • node startale.js points      → poin & agregat'));
+    console.log(dim('  Artinya: tanpa kunci dompet, tidak ada cara sah menyusun transaksi swap'));
+    console.log(dim('  dari sisi Node. Script ini sengaja tidak meminta private key.'));
     console.log('');
-    console.log(dim('  Untuk swap: buka aplikasi → Swap. Script tidak akan memalsukan transaksi.'));
+    console.log(dim('  Jalankan swap di aplikasi Startale, lalu pantau hasilnya di sini:'));
+    console.log(dim('    node startale.js wallet      → saldo ETH / USDC.e setelah swap'));
+    console.log(dim('    node startale.js missions    → misi "Swap for USDC" berubah selesai'));
     process.exitCode = 2;
+  },
+
+  async auto() {
+    console.log(dim(
+      `mode auto · GM harian (zona UTC${ENV.GM_TZ_OFFSET >= 0 ? '+' : ''}${ENV.GM_TZ_OFFSET}) · ` +
+      `cek tiap ${Math.round(ENV.POLL_SECONDS / 60)} menit`,
+    ));
+    let round = 0;
+    for (;;) {
+      round += 1;
+      try {
+        const g = gmStatus();
+        if (!g.done) {
+          await sendGm();
+          ok(`${new Date().toISOString().slice(11, 19)} · GM terkirim untuk ${g.today} ${dim('(total ' + (g.count + 1) + '×)')}`);
+        } else if (!QUIET) {
+          console.log(dim(`${new Date().toISOString().slice(11, 19)} · GM ${g.today} sudah · menunggu hari berikutnya`));
+        }
+        try {
+          const pts = await api('GET', '/points');
+          if (!QUIET) console.log(dim(`  poin: ${typeof pts === 'object' ? JSON.stringify(pts).slice(0, 90) : pts}`));
+        } catch (e) {
+          if (!QUIET) warn(`poin dilewati: ${e.code}`);
+        }
+      } catch (e) {
+        if (e.status === 401) { fail('token ditolak — ambil token Dynamic baru: node startale.js token'); break; }
+        warn(`putaran ${round}: ${e.code || ''} ${e.message}`);
+      }
+      if (ENV.MAX_ROUNDS && round >= ENV.MAX_ROUNDS) break;
+      const wait = ENV.POLL_SECONDS * 1000 * (0.9 + Math.random() * 0.2);
+      if (!QUIET) console.log(dim(`menunggu ${Math.round(wait / 60000)} menit…`));
+      await sleep(wait);
+    }
+  },
+
+  async liquidity() {
+    const params = posArgs().slice(1);
+    const qs = params.length ? '?' + params.join('&') : '';
+    try {
+      const data = await api('GET', '/liquidity-position' + qs);
+      if (JSON_OUT) return console.log(JSON.stringify(data, null, 2));
+      const list = Array.isArray(data) ? data : data?.positions || data?.items || [];
+      if (!Array.isArray(list) || !list.length) return info('tidak ada posisi likuiditas' + (qs ? ` untuk ${qs}` : ''));
+      console.log('');
+      table(['POOL', 'TOKEN', 'NILAI USD', 'STATUS'], list.slice(0, 15).map((p) => [
+        String(p.poolId || p.pool || p.id || '-').slice(0, 18),
+        String(p.tokenSymbol || p.symbol || '-').slice(0, 12),
+        String(p.valueUsd ?? p.liquidityPoolSizeUsd ?? '-'),
+        p.inRange === true ? green('in range') : p.inRange === false ? yellow('out of range') : '-',
+      ]), ['l', 'l', 'r', 'l']);
+    } catch (e) {
+      if (e.status === 404) return warn('endpoint likuiditas tidak tersedia untuk akun ini');
+      throw e;
+    }
   },
 
   async referral() {
@@ -618,6 +733,13 @@ const cmds = {
       console.log(`  ${dim('soneium  ')} ${bold(bal.toFixed(6))} ETH ${dim('(chain 1868, read-only)')}`);
     } catch (e) {
       warn(`gagal baca saldo Soneium: ${e.message}`);
+    }
+    for (const sym of ['USDC', 'WETH']) {
+      const tok = TOKENS[sym];
+      try {
+        const wei = await erc20Balance(ENV.SONEIUM_RPC, tok.address, address);
+        console.log(`  ${dim((tok.symbol + '      ').slice(0, 9))} ${bold(fmtUnits(wei, tok.decimals))} ${tok.symbol}`);
+      } catch { /* RPC sibuk */ }
     }
     console.log('');
     console.log(dim('  Read-only: script tidak memegang private key dan tidak menandatangani transaksi.'));
@@ -697,7 +819,7 @@ async function main() {
       ['missions --auto', 'kerjakan misi yang bisa lewat API (GM)'],
       ['wallet', 'alamat tertaut + saldo Soneium (read-only)'],
       ['liquidity', 'posisi likuiditas (read-only)'],
-      ['swap', 'penjelasan kenapa swap tidak bisa dari script'],
+      ['swap [DARI] [KE]', 'preflight swap: token, saldo, dan batasannya'],
       ['debug', 'tes backend + token'],
     ], ['l', 'l']);
     console.log(`\n${dim('contoh:')} node startale.js login`);
