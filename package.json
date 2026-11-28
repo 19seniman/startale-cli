@@ -2,7 +2,15 @@
   "name": "startale-cli",
   "version": "1.0.0",
   "type": "module",
-  "bin": { "startale": "./startale.js" },
-  "dependencies": { "dotenv": "^16.4.5" },
-  "license": "MIT"
+  "bin": {
+    "startale": "./startale.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "viem": "^2.21.0"
+  },
+  "license": "MIT",
+  "scripts": {
+    "swap": "node swap.js"
+  }
 }

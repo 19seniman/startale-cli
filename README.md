@@ -93,3 +93,35 @@ embedded wallet di aplikasi. `liquidity` hanya membaca posisi via `GET /liquidit
 - Alur **email OTP milik Dynamic** (yang dipakai halaman sign-up) mewajibkan `captchaToken`
   Cloudflare Turnstile, jadi tidak bisa dijalankan dari Node tanpa bantuan browser.
 - Kode referral dipasang **setelah** akun terbentuk (`POST /user {code}`), bukan bagian dari login.
+
+
+## Swap interaktif
+
+```bash
+node swap.js
+```
+
+```
+  pilih pair swap:
+   1. ETH  → USDSC
+   2. USDSC → ETH
+
+  nomor  : 1
+  jumlah ETH: 0.0002
+
+  estimasi 0.330903 USDSC (fee 0.002845)
+  minimum  0.324778 USDSC (slippage 1%)
+✔ simulasi lolos
+  kirim 0.0002 ETH sekarang? (y/n):
+```
+
+Batas yang perlu diketahui:
+
+| Hal | Nilai |
+|---|---|
+| minimal ETH | `0.0001` |
+| minimal USDSC | `0.3` |
+| batas aman ETH per swap | `0.0002` (di atas itu program template membatasi output) |
+| USDSC → ETH | belum bisa dari Node (izin Permit2 sekali pakai) |
+
+Tanpa `PRIVATE_KEY`, script hanya menyiapkan + quote + simulasi, tidak mengirim.
