@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.0.1';
+const VERSION = '1.0.2';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -230,7 +230,8 @@ const cmds = {
       if (probe.status === 200) {
         ok(`token diterima backend (GET /points ${probe.status})`);
       } else {
-        warn(`backend menolak token Privy (${probe.status}) — lihat catatan di bawah`);
+        const why = typeof probe.json === 'object' && probe.json ? JSON.stringify(probe.json) : String(probe.text || '').slice(0, 160);
+        warn(`backend menolak token Privy (${probe.status}) · ${why}`);
         console.log(dim('  backend Startale sekarang memakai token Dynamic; jalankan:'));
         console.log(dim('  node startale.js token <ACCESS_TOKEN_DYNAMIC>'));
       }
