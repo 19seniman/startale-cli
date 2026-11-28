@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.2.1';
+const VERSION = '1.2.2';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -233,10 +233,21 @@ function gmStatus() {
 }
 
 async function sendGm() {
-  const res = await api('POST', '/mission/daily-gm/progress');
-  const st = loadState();
-  saveState({ lastGmDay: dayKey(ENV.GM_TZ_OFFSET), gmCount: (st.gmCount || 0) + 1, lastGmAt: new Date().toISOString() });
-  return res;
+  try {
+    const res = await api('POST', '/mission/daily-gm/progress');
+    const st = loadState();
+    saveState({ lastGmDay: dayKey(ENV.GM_TZ_OFFSET), gmCount: (st.gmCount || 0) + 1, lastGmAt: new Date().toISOString() });
+    return { ...res, already: false };
+  } catch (e) {
+    const msg = String(e.message || '') + JSON.stringify(e.body || {});
+    if (/already\s*progress|already\s*completed|already\s*checked/i.test(msg)) {
+      // server bilang sudah hari ini → samakan state lokal supaya tidak diulang
+      const st = loadState();
+      saveState({ lastGmDay: dayKey(ENV.GM_TZ_OFFSET), gmCount: st.gmCount || 0, lastGmAt: new Date().toISOString() });
+      return { already: true };
+    }
+    throw e;
+  }
 }
 
 // ─────────────────────────────────────── wallet (tanpa private key) ───────────────────────────────────────
@@ -400,9 +411,13 @@ const cmds = {
         if (finished) continue;
         if (id.includes('daily-gm') || title.includes('gm')) {
           try {
-            await sendGm();
-            done += 1;
-            ok(`misi otomatis: ${m.title || id} ${dim('terkirim')}`);
+            const r = await sendGm();
+            if (r.already) {
+              ok(`misi ${m.title || id}: ${dim('sudah tercatat hari ini')}`);
+            } else {
+              done += 1;
+              ok(`misi otomatis: ${m.title || id} ${dim('terkirim')}`);
+            }
           } catch (e) {
             if (!QUIET) warn(`gagal kirim ${m.title || id}: ${e.code}`);
           }
@@ -412,18 +427,19 @@ const cmds = {
       console.log('');
     }
 
-    table(['MISI', 'STATUS', 'OTOMATIS', 'REWARD'], list.slice(0, 15).map((m) => {
+    table(['ID', 'MISI', 'STATUS', 'OTOMATIS', 'REWARD'], list.slice(0, 20).map((m) => {
       const id = String(m.id || m.missionId || m.slug || '').toLowerCase();
       const title = String(m.title || m.name || '').toLowerCase();
       const finished = m.completed === true || m.claimed === true || m.status === 'completed';
       const automatable = id.includes('daily-gm') || title.includes('gm');
       return [
-        String(m.title || m.name || m.id).slice(0, 32),
+        String(m.id || m.missionId || m.slug || '-').slice(0, 16),
+        String(m.title || m.name || m.id).slice(0, 30),
         finished ? green('selesai') : yellow('terbuka'),
         finished ? dim('-') : automatable ? green('ya (GM)') : dim('butuh on-chain'),
         String(m.reward ?? m.points ?? '-'),
       ];
-    }), ['l', 'l', 'l', 'r']);
+    }), ['l', 'l', 'l', 'l', 'r']);
   },
 
   async gm() {
@@ -434,7 +450,8 @@ const cmds = {
     }
     const res = await sendGm();
     if (JSON_OUT) return console.log(JSON.stringify(res, null, 2));
-    ok(`GM terkirim untuk ${bold(g.today)}`);
+    if (res.already) ok(`GM ${bold(g.today)} sudah tercatat di server ${dim('(tidak perlu dikirim ulang)')}`);
+    else ok(`GM terkirim untuk ${bold(g.today)}`);
     render(res);
   },
 
