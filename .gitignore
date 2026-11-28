@@ -1,0 +1,11 @@
+node_modules/
+.env
+.startale.json
+*.log
+signup.html
+app.js
+ch/
+ch2/
+chunks.txt
+cand.txt
+privy.js

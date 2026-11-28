@@ -1,0 +1,395 @@
+#!/usr/bin/env node
+/**
+ * startale.js — CLI Startale App (app.startale.com)
+ * author 19Seniman
+ *
+ * Login: email + kode OTP (Privy passwordless) atau tempel access token Dynamic.
+ * Token disimpan lokal dan dicetak siap-paste ke .env.
+ */
+import 'dotenv/config';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline/promises';
+import { fileURLToPath } from 'node:url';
+
+const VERSION = '1.0.0';
+const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
+const JSON_OUT = process.argv.includes('--json');
+const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
+const C = (code) => (s) => (NO_COLOR ? String(s) : `\u001b[${code}m${s}\u001b[0m`);
+const dim = C('2'), bold = C('1'), cyan = C('36'), green = C('32'), yellow = C('33'), red = C('31');
+
+// ─────────────────────────────────────── banner ───────────────────────────────────────
+function banner() {
+  if (QUIET || !process.stdout.isTTY || JSON_OUT) return;
+  const w = 46;
+  const line = (l, r) => dim(l + '─'.repeat(w) + r);
+  const row = (a, b) => dim('│') + ' ' + bold(a.padEnd(9)) + ' ' + b.padEnd(w - 11) + dim('│');
+  console.log('');
+  console.log(line('┌', '┐'));
+  console.log(dim('│') + ' ' + cyan(bold('S T A R T A L E')) + dim('  app companion'.padEnd(w - 19)) + dim('│'));
+  console.log(row('project', 'Startale · app.startale.com'));
+  console.log(row('author', '19Seniman'));
+  console.log(row('build', `v${VERSION}`));
+  console.log(line('└', '┘'));
+  console.log('');
+}
+
+// ─────────────────────────────────────── config ───────────────────────────────────────
+const BASE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const ENV = {
+  API_URL: (process.env.API_URL || 'https://api-app.startale.com/api/v1').replace(/\/+$/, ''),
+  PRIVY_URL: process.env.PRIVY_URL || 'https://auth.privy.io/api/v1',
+  PRIVY_APP_ID: process.env.PRIVY_APP_ID || 'cmd47wwxp00rtl20myv7bqj6v',
+  ORIGIN: process.env.ORIGIN || 'https://app.startale.com',
+  EMAIL: (process.env.EMAIL || '').trim(),
+  TOKEN: (process.env.TOKEN || '').trim(),
+  REFERRAL_CODE: (process.env.REFERRAL_CODE || '').trim(),
+  STATE_FILE: process.env.STATE_FILE || '.startale.json',
+};
+
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+// ─────────────────────────────────────── util ───────────────────────────────────────
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const ok = (m) => console.log(`${green('✔')} ${m}`);
+const warn = (m) => console.log(`${yellow('!')} ${m}`);
+const fail = (m) => console.log(`${red('✖')} ${m}`);
+const info = (m) => console.log(`${cyan('·')} ${m}`);
+
+function table(headers, rows, align = []) {
+  const widths = headers.map((h, i) => Math.max(String(h).length, ...rows.map((r) => String(r[i] ?? '').length)));
+  console.log(headers.map((h, i) => bold(String(h).padEnd(widths[i]))).join('  '));
+  console.log(dim(widths.map((w) => '─'.repeat(w)).join('  ')));
+  for (const r of rows) {
+    console.log(r.map((c, i) => {
+      const s = String(c ?? '');
+      return align[i] === 'r' ? s.padStart(widths[i]) : s.padEnd(widths[i]);
+    }).join('  '));
+  }
+}
+
+class ApiError extends Error {
+  constructor(status, code, body) {
+    super(code || `http_${status}`);
+    this.status = status;
+    this.code = code || `http_${status}`;
+    this.body = body;
+  }
+}
+
+async function http(url, { method = 'GET', headers = {}, body, timeout = 30_000 } = {}) {
+  const res = await fetch(url, {
+    method,
+    headers: { accept: 'application/json', ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(timeout),
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch { /* bukan json */ }
+  return { status: res.status, json, text };
+}
+
+// ─────────────────────────────────────── state ───────────────────────────────────────
+const statePath = path.isAbsolute(ENV.STATE_FILE) ? ENV.STATE_FILE : path.join(BASE_DIR, ENV.STATE_FILE);
+
+function loadState() {
+  try { return JSON.parse(fs.readFileSync(statePath, 'utf8')); } catch { return {}; }
+}
+function saveState(patch) {
+  const next = { ...loadState(), ...patch, savedAt: new Date().toISOString() };
+  try { fs.writeFileSync(statePath, JSON.stringify(next, null, 2), { mode: 0o600 }); } catch (e) {
+    warn(`gagal menyimpan state: ${e.message}`);
+  }
+  return next;
+}
+
+/** token JWT: ambil payload tanpa verifikasi tanda tangan (hanya untuk dibaca) */
+function jwtPayload(token) {
+  try {
+    const part = String(token).split('.')[1];
+    return JSON.parse(Buffer.from(part, 'base64url').toString('utf8'));
+  } catch { return null; }
+}
+
+function tokenDaysLeft(token) {
+  const p = jwtPayload(token);
+  if (!p?.exp) return null;
+  return Math.round((p.exp * 1000 - Date.now()) / 86_400_000);
+}
+
+// ─────────────────────────────────────── auth: privy email otp ───────────────────────────────────────
+const privyHeaders = () => ({
+  'content-type': 'application/json',
+  'privy-app-id': ENV.PRIVY_APP_ID,
+  origin: ENV.ORIGIN,
+  referer: ENV.ORIGIN + '/',
+  'user-agent': UA,
+});
+
+async function otpInit(email) {
+  const r = await http(`${ENV.PRIVY_URL}/passwordless/init`, {
+    method: 'POST',
+    headers: privyHeaders(),
+    body: { email },
+  });
+  if (r.status !== 200) {
+    throw new ApiError(r.status, r.json?.code || r.json?.error || 'otp_init_failed', r.json || r.text);
+  }
+  return r.json;
+}
+
+async function otpAuthenticate(email, code) {
+  const r = await http(`${ENV.PRIVY_URL}/passwordless/authenticate`, {
+    method: 'POST',
+    headers: privyHeaders(),
+    body: { email, code, mode: 'login-or-signup' },
+  });
+  if (r.status !== 200) {
+    throw new ApiError(r.status, r.json?.code || r.json?.error || 'otp_verify_failed', r.json || r.text);
+  }
+  return r.json;
+}
+
+// ─────────────────────────────────────── auth: dynamic token ───────────────────────────────────────
+function useToken(token) {
+  const p = jwtPayload(token);
+  saveState({ token, tokenKind: p?.iss?.includes('privy') ? 'privy' : 'dynamic', email: ENV.EMAIL || undefined });
+  return p;
+}
+
+// ─────────────────────────────────────── backend ───────────────────────────────────────
+async function api(method, route, body) {
+  const token = loadState().token || ENV.TOKEN;
+  if (!token) throw new ApiError(0, 'no_token', null);
+  const r = await http(ENV.API_URL + route, {
+    method,
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${token}`,
+      origin: ENV.ORIGIN,
+      referer: ENV.ORIGIN + '/',
+      'user-agent': UA,
+    },
+    body,
+  });
+  if (r.status >= 400) {
+    throw new ApiError(r.status, r.json?.error?.code || r.json?.error || `http_${r.status}`, r.json || r.text);
+  }
+  return r.json;
+}
+
+/** uji token ke backend tanpa mengubah apa pun (GET) */
+async function probeBackend(token) {
+  const r = await http(ENV.API_URL + '/points', {
+    headers: {
+      authorization: `Bearer ${token}`,
+      origin: ENV.ORIGIN,
+      referer: ENV.ORIGIN + '/',
+      'user-agent': UA,
+    },
+  });
+  return { status: r.status, json: r.json, text: r.text };
+}
+
+// ─────────────────────────────────────── commands ───────────────────────────────────────
+const cmds = {
+  async login() {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      const email = ENV.EMAIL || (await rl.question('email       : ')).trim();
+      if (!email) return warn('email kosong');
+      await otpInit(email);
+      ok(`kode OTP dikirim ke ${bold(email)} ${dim('(berlaku beberapa menit)')}`);
+      info('cek inbox/spam, lalu tempel kodenya di bawah');
+      const code = (await rl.question('kode OTP    : ')).trim();
+      if (!code) return warn('kode kosong');
+
+      const res = await otpAuthenticate(email, code);
+      saveState({
+        email,
+        token: res.token,
+        refreshToken: res.refresh_token,
+        tokenKind: 'privy',
+        privyUserId: res.user?.id,
+      });
+      ok(`login berhasil · privy user ${dim(String(res.user?.id || '-').slice(0, 12))}`);
+      console.log('');
+      const probe = await probeBackend(res.token);
+      if (probe.status === 200) {
+        ok(`token diterima backend (GET /points ${probe.status})`);
+      } else {
+        warn(`backend menolak token Privy (${probe.status}) — lihat catatan di bawah`);
+        console.log(dim('  backend Startale sekarang memakai token Dynamic; jalankan:'));
+        console.log(dim('  node startale.js token <ACCESS_TOKEN_DYNAMIC>'));
+      }
+      printEnv();
+    } finally {
+      rl.close();
+    }
+  },
+
+  async token() {
+    const raw = posArgs()[1] || '';
+    if (!raw) return warn('contoh: node startale.js token eyJhbGciOi...');
+    const p = useToken(raw);
+    console.log('');
+    if (p) {
+      console.log(`  ${dim('iss     ')} ${p.iss || '-'}`);
+      console.log(`  ${dim('sub     ')} ${p.sub || '-'}`);
+      console.log(`  ${dim('exp     ')} ${p.exp ? new Date(p.exp * 1000).toISOString().slice(0, 19) + `Z (${tokenDaysLeft(raw)} hari)` : '-'}`);
+    }
+    const probe = await probeBackend(raw);
+    if (probe.status === 200) ok(`token diterima backend (GET /points ${probe.status})`);
+    else warn(`backend menolak token (${probe.status})`);
+    printEnv();
+  },
+
+  async whoami() {
+    const st = loadState();
+    const token = st.token || ENV.TOKEN;
+    if (!token) return warn('belum ada token — jalankan: node startale.js login');
+    const p = jwtPayload(token) || {};
+    console.log('');
+    table(['FIELD', 'NILAI'], [
+      ['email', st.email || ENV.EMAIL || '-'],
+      ['jenis token', st.tokenKind || '-'],
+      ['issuer', p.iss || '-'],
+      ['subject', String(p.sub || '-').slice(0, 24)],
+      ['kedaluwarsa', p.exp ? `${new Date(p.exp * 1000).toISOString().slice(0, 19)}Z (${tokenDaysLeft(token)} hari)` : '-'],
+      ['tersimpan di', path.basename(statePath)],
+    ], ['l', 'l']);
+  },
+
+  async verify() {
+    const st = loadState();
+    const token = st.token || ENV.TOKEN;
+    if (!token) return warn('belum ada token');
+    const probe = await probeBackend(token);
+    if (probe.status === 200) {
+      ok(`token valid · GET /points ${probe.status}`);
+      if (probe.json && !JSON_QUIET()) console.log(JSON.stringify(probe.json).slice(0, 300));
+    } else {
+      fail(`token ditolak · ${probe.status} ${typeof probe.json === 'object' ? JSON.stringify(probe.json).slice(0, 160) : probe.text.slice(0, 160)}`);
+    }
+  },
+
+  async points() {
+    const data = await api('GET', '/points');
+    if (JSON_OUT) return console.log(JSON.stringify(data, null, 2));
+    console.log('');
+    if (typeof data === 'object' && data !== null && 'points' in data) {
+      console.log(`  ${dim('poin total')} ${bold(data.points)}`);
+      return;
+    }
+    render(data);
+  },
+
+  async missions() {
+    const data = await api('GET', '/mission');
+    if (JSON_OUT) return console.log(JSON.stringify(data, null, 2));
+    const list = Array.isArray(data) ? data : data?.missions || [];
+    if (!list.length) return info('tidak ada misi');
+    console.log('');
+    table(['MISI', 'STATUS', 'REWARD'], list.slice(0, 15).map((m) => [
+      String(m.title || m.name || m.id).slice(0, 34),
+      m.completed ? green('selesai') : dim(String(m.status || 'terbuka')),
+      String(m.reward ?? m.points ?? '-'),
+    ]), ['l', 'l', 'r']);
+  },
+
+  async referral() {
+    const code = posArgs()[1] || ENV.REFERRAL_CODE;
+    if (!code) return warn('contoh: node startale.js referral AGEFWD37');
+    const res = await api('POST', '/user', { code });
+    if (JSON_OUT) return console.log(JSON.stringify(res, null, 2));
+    ok(`kode referral ${bold(code)} diterima`);
+    if (res?.referral_code || res?.referral?.referral_code) {
+      info(`kode kamu: ${bold(res.referral_code || res.referral.referral_code)}`);
+    }
+    render(res);
+  },
+
+  async debug() {
+    const st = loadState();
+    console.log(`${dim('api        ')} ${ENV.API_URL}`);
+    console.log(`${dim('privy      ')} ${ENV.PRIVY_URL} ${dim('· app ' + ENV.PRIVY_APP_ID)}`);
+    console.log(`${dim('origin     ')} ${ENV.ORIGIN}`);
+    console.log(`${dim('email      ')} ${st.email || ENV.EMAIL || dim('belum diset')}`);
+    console.log(`${dim('token      ')} ${st.token || ENV.TOKEN ? dim('ada') : red('kosong')}`);
+    try {
+      const r = await http('https://api-app.startale.com/health');
+      ok(`backend hidup · ${r.text.trim()}`);
+    } catch (e) {
+      fail(`backend tidak merespons · ${e.message}`);
+    }
+    const token = st.token || ENV.TOKEN;
+    if (token) {
+      const probe = await probeBackend(token);
+      if (probe.status === 200) ok('token diterima backend');
+      else warn(`token ditolak backend · ${probe.status}`);
+    }
+  },
+};
+
+function render(obj) {
+  if (obj === null || obj === undefined) return;
+  if (typeof obj !== 'object') return console.log(obj);
+  const rows = Object.entries(obj)
+    .filter(([, v]) => typeof v !== 'object')
+    .slice(0, 20)
+    .map(([k, v]) => [k, String(v)]);
+  if (rows.length) table(['FIELD', 'NILAI'], rows, ['l', 'l']);
+}
+
+function printEnv() {
+  const st = loadState();
+  console.log('');
+  console.log(bold('siap tempel ke .env'));
+  console.log(dim('─'.repeat(46)));
+  if (st.email) console.log(`EMAIL=${st.email}`);
+  if (st.token) console.log(`TOKEN=${st.token}`);
+  if (st.refreshToken) console.log(`REFRESH_TOKEN=${st.refreshToken}`);
+  console.log(dim('─'.repeat(46)));
+}
+
+const JSON_QUIET = () => JSON_OUT || QUIET;
+
+function posArgs() {
+  return process.argv.slice(2).filter((a) => !a.startsWith('-'));
+}
+
+// ─────────────────────────────────────── main ───────────────────────────────────────
+async function main() {
+  const argv = posArgs();
+  const cmd = argv[0] || 'whoami';
+  banner();
+  const fn = cmds[cmd];
+  if (!fn) {
+    console.log(`${bold('startale.js')} ${dim('v' + VERSION)}`);
+    console.log('');
+    console.log(table(['PERINTAH', 'KETERANGAN'], [
+      ['login', 'email + kode OTP (Privy passwordless)'],
+      ['token <jwt>', 'pakai access token Dynamic dari browser'],
+      ['whoami', 'isi token yang tersimpan'],
+      ['verify', 'uji token ke backend'],
+      ['points', 'poin akun'],
+      ['missions', 'daftar misi'],
+      ['referral <KODE>', 'pasang kode referral (mis. AGEFWD37)'],
+      ['debug', 'tes backend + token'],
+    ], ['l', 'l']));
+    console.log(`\n${dim('contoh:')} node startale.js login`);
+    process.exitCode = 1;
+    return;
+  }
+  await fn();
+}
+
+main().catch((e) => {
+  fail(e.code ? `[${e.code}] ${e.message}` : e.message);
+  if (e.status === 401) console.log(dim('  token tidak valid → node startale.js token <jwt>'));
+  if (e.status === 400 && e.body) console.log(dim('  detail: ' + JSON.stringify(e.body).slice(0, 200)));
+  if (process.env.DEBUG) console.error(e);
+  process.exit(1);
+});
