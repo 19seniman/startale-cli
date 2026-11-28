@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.0.2';
+const VERSION = '1.0.3';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -242,8 +242,22 @@ const cmds = {
   },
 
   async token() {
-    const raw = posArgs()[1] || '';
-    if (!raw) return warn('contoh: node startale.js token eyJhbGciOi...');
+    let raw = posArgs().slice(1).join(' ').trim();
+    if (!raw) {
+      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+      try {
+        console.log(dim('tempel token / baris "authorization: Bearer ..." lalu Enter:'));
+        raw = (await rl.question('> ')).trim();
+      } finally {
+        rl.close();
+      }
+    }
+    // bersihkan: prefix Bearer, kutip, newline
+    raw = raw.replace(/^authorization\s*:\s*/i, '').replace(/^bearer\s+/i, '').replace(/["'\r\n]/g, '').trim();
+    if (!raw) return warn('token kosong');
+    if (raw.split('.').length !== 3) {
+      return warn(`bukan JWT 3 bagian (dapat ${raw.split('.').length}) — pastikan hanya nilainya, tanpa "Bearer"`);
+    }
     const p = useToken(raw);
     console.log('');
     if (p) {
