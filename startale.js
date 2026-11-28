@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.3.0';
+const VERSION = '1.3.1';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -257,6 +257,7 @@ const EVM_ADDR = /^0x[0-9a-fA-F]{40}$/;
 const TOKENS = {
   'USDC':   { address: '0xbA9986D2381edf1DA03B0B9c1f8b00dc4AacC369', symbol: 'USDC.e', decimals: 6 },
   'USDC.E': { address: '0xbA9986D2381edf1DA03B0B9c1f8b00dc4AacC369', symbol: 'USDC.e', decimals: 6 },
+  'USDSC':  { address: '0x3f99231dD03a9F0E7e3421c92B7b90fbe012985a', symbol: 'USDSC', decimals: 6 },
   'WETH':   { address: '0x4200000000000000000000000000000000000006', symbol: 'WETH', decimals: 18 },
   'ETH':    { native: true, symbol: 'ETH', decimals: 18 },
 };
@@ -612,14 +613,21 @@ const cmds = {
 
     console.log(`${bold('swap')} — ${yellow('preflight saja, bukan eksekusi')}`);
     console.log('');
-    console.log(dim('  Yang sudah terbukti dari pembongkaran bundel:'));
-    console.log(dim('  • tidak ada endpoint swap di api-app.startale.com'));
-    console.log(dim('  • rutenya on-chain: Uniswap v4 (V4Quoter, UniversalRouter, Permit2, PositionManager)'));
+    console.log(dim('  Fakta yang sudah diverifikasi on-chain (Soneium, chain 1868):'));
+    console.log(dim('  • token USDSC 0x3f99…985a — TransparentUpgradeableProxy, symbol()=USDSC, decimals()=6'));
+    console.log(dim('  • router 0x206d…f077 — kontrak "Router" (verified), fungsi:'));
+    console.log(dim('      swap(logic, srcToken, dstToken, maxAmountIn, minAmountOut, program)'));
+    console.log(dim('      swapMulti(...), rescueTokens, owner'));
+    console.log(dim('  • `program` = bytes opak berisi instruksi DEX; encoder-nya tidak ada di bundel web'));
     console.log(dim('  • tanda tangan dibuat signer dompet di perangkat — bukan di server'));
-    console.log(dim('  • agregator publik (KyberSwap, Odos, ParaSwap, OpenOcean) tidak mendukung chain 1868'));
     console.log('');
-    console.log(dim('  Artinya: tanpa kunci dompet, tidak ada cara sah menyusun transaksi swap'));
-    console.log(dim('  dari sisi Node. Script ini sengaja tidak meminta private key.'));
+    console.log(dim('  Artinya: dua hal dibutuhkan — encoder `program` dan tanda tangan dompet.'));
+    console.log(dim('  Script ini sengaja tidak meminta private key, jadi eksekusi tetap di aplikasi.'));
+    console.log('');
+    console.log(dim('  Cara membuka jalur otomatis (butuh 1 transaksi contoh darimu):'));
+    console.log(dim('  1) lakukan satu swap kecil USDSC→ETH di aplikasi'));
+    console.log(dim('  2) kirim tautan tx-nya dari explorer soneium.blockscout.com'));
+    console.log(dim('  3) dari calldata tx itu saya bisa membongkar struktur `program`'));
     console.log('');
     console.log(dim('  Jalankan swap di aplikasi Startale, lalu pantau hasilnya di sini:'));
     console.log(dim('    node startale.js wallet      → saldo ETH / USDC.e setelah swap'));
@@ -734,7 +742,7 @@ const cmds = {
     } catch (e) {
       warn(`gagal baca saldo Soneium: ${e.message}`);
     }
-    for (const sym of ['USDC', 'WETH']) {
+    for (const sym of ['USDSC', 'USDC', 'WETH']) {
       const tok = TOKENS[sym];
       try {
         const wei = await erc20Balance(ENV.SONEIUM_RPC, tok.address, address);
