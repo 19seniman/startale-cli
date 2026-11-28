@@ -53,6 +53,8 @@ milik Dynamic (diawali `eyJ`). Tempel apa adanya.
 | `referral <KODE>` | pasang kode undangan, mis. `AGEFWD37` |
 | `gm` | kirim misi harian GM (sekali per hari, `--force` untuk paksa) |
 | `auto` | loop: GM harian + pantau poin |
+| `missions --auto` | kerjakan misi yang bisa lewat API (GM) |
+| `wallet` | alamat tertaut + saldo Soneium (read-only) |
 | `liquidity` | posisi likuiditas (read-only) |
 | `swap` | penjelasan batasan swap |
 | `debug` | tes backend + token |
@@ -66,6 +68,17 @@ node startale.js auto    # cek tiap POLL_SECONDS, kirim saat ganti hari
 
 Tanggal mengikuti `GM_TZ_OFFSET` (default 7 = WIB) dan disimpan di `.startale.json`,
 jadi tidak dobel walau script dijalankan berkali-kali atau di-restart.
+
+## Wallet tanpa private key
+
+Script **tidak** memakai private key. `wallet` hanya membaca:
+
+- identitas Dynamic dari token (`sub`, `iss`)
+- alamat yang kamu isi di `WALLET_ADDRESS`
+- saldo native Soneium lewat RPC publik (`eth_getBalance`)
+
+Embedded wallet menyimpan kuncinya di perangkat, jadi backend tidak selalu membagikan alamatnya.
+Kalau `GET /user` tidak mengembalikan alamat, isi `WALLET_ADDRESS` manual di `.env`.
 
 ## Swap & likuiditas
 

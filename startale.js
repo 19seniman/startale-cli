@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -46,6 +46,8 @@ const ENV = {
   TOKEN: (process.env.TOKEN || '').trim(),
   REFERRAL_CODE: (process.env.REFERRAL_CODE || '').trim(),
   GM_TZ_OFFSET: Number(process.env.GM_TZ_OFFSET ?? 0),   // jam offset dari UTC (0 = UTC, 7 = WIB)
+  WALLET_ADDRESS: (process.env.WALLET_ADDRESS || '').trim(),
+  SONEIUM_RPC: process.env.SONEIUM_RPC || 'https://rpc.soneium.org',
   POLL_SECONDS: Number(process.env.POLL_SECONDS || 3600),
   MAX_ROUNDS: Number(process.env.MAX_ROUNDS || 0),
   STATE_FILE: process.env.STATE_FILE || '.startale.json',
@@ -226,6 +228,37 @@ async function sendGm() {
   return res;
 }
 
+// ─────────────────────────────────────── wallet (tanpa private key) ───────────────────────────────────────
+const EVM_ADDR = /^0x[0-9a-fA-F]{40}$/;
+
+/** cari alamat EVM di mana pun dalam payload */
+function deepAddress(obj, depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 4) return '';
+  for (const [k, v] of Object.entries(obj)) {
+    if (typeof v === 'string' && EVM_ADDR.test(v) && /wallet|address|account|eoa|smart/i.test(k)) return v;
+  }
+  for (const v of Object.values(obj)) {
+    if (v && typeof v === 'object') {
+      const hit = deepAddress(v, depth + 1);
+      if (hit) return hit;
+    }
+  }
+  return '';
+}
+
+/** saldo native on-chain lewat RPC publik — read-only, tidak perlu kunci */
+async function nativeBalance(rpc, address) {
+  const r = await http(rpc, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: { jsonrpc: '2.0', id: 1, method: 'eth_getBalance', params: [address, 'latest'] },
+  });
+  const hex = r.json?.result;
+  if (!hex) throw new Error(r.json?.error?.message || 'gagal membaca saldo');
+  const wei = BigInt(hex);
+  return Number(wei) / 1e18;
+}
+
 // ─────────────────────────────────────── commands ───────────────────────────────────────
 const cmds = {
   async login() {
@@ -335,16 +368,45 @@ const cmds = {
   },
 
   async missions() {
+    const auto = process.argv.includes('--auto');
     const data = await api('GET', '/mission');
     if (JSON_OUT) return console.log(JSON.stringify(data, null, 2));
     const list = Array.isArray(data) ? data : data?.missions || [];
     if (!list.length) return info('tidak ada misi');
     console.log('');
-    table(['MISI', 'STATUS', 'REWARD'], list.slice(0, 15).map((m) => [
-      String(m.title || m.name || m.id).slice(0, 34),
-      m.completed ? green('selesai') : dim(String(m.status || 'terbuka')),
-      String(m.reward ?? m.points ?? '-'),
-    ]), ['l', 'l', 'r']);
+    if (auto) {
+      let done = 0;
+      for (const m of list) {
+        const id = String(m.id || m.missionId || m.slug || '').toLowerCase();
+        const title = String(m.title || m.name || '').toLowerCase();
+        const finished = m.completed === true || m.claimed === true || m.status === 'completed';
+        if (finished) continue;
+        if (id.includes('daily-gm') || title.includes('gm')) {
+          try {
+            await sendGm();
+            done += 1;
+            ok(`misi otomatis: ${m.title || id} ${dim('terkirim')}`);
+          } catch (e) {
+            if (!QUIET) warn(`gagal kirim ${m.title || id}: ${e.code}`);
+          }
+        }
+      }
+      if (!done && !QUIET) info('tidak ada misi yang bisa dikerjakan otomatis sekarang');
+      console.log('');
+    }
+
+    table(['MISI', 'STATUS', 'OTOMATIS', 'REWARD'], list.slice(0, 15).map((m) => {
+      const id = String(m.id || m.missionId || m.slug || '').toLowerCase();
+      const title = String(m.title || m.name || '').toLowerCase();
+      const finished = m.completed === true || m.claimed === true || m.status === 'completed';
+      const automatable = id.includes('daily-gm') || title.includes('gm');
+      return [
+        String(m.title || m.name || m.id).slice(0, 32),
+        finished ? green('selesai') : yellow('terbuka'),
+        finished ? dim('-') : automatable ? green('ya (GM)') : dim('butuh on-chain'),
+        String(m.reward ?? m.points ?? '-'),
+      ];
+    }), ['l', 'l', 'l', 'r']);
   },
 
   async gm() {
@@ -442,6 +504,51 @@ const cmds = {
     render(res);
   },
 
+  async wallet() {
+    const st = loadState();
+    const token = st.token || ENV.TOKEN;
+    console.log('');
+    if (st.email) console.log(`  ${dim('akun     ')} ${st.email}`);
+    if (token) {
+      const p = jwtPayload(token) || {};
+      console.log(`  ${dim('dynamic  ')} ${String(p.sub || '-').slice(0, 32)} ${dim('(' + (p.iss || '-') + ')')}`);
+    }
+
+    let address = EVM_ADDR.test(ENV.WALLET_ADDRESS) ? ENV.WALLET_ADDRESS : '';
+    let source = address ? '.env WALLET_ADDRESS' : '';
+
+    if (!address && token) {
+      try {
+        const me = await api('GET', '/user');
+        address = deepAddress(me) || '';
+        source = address ? 'GET /user' : '';
+        if (!address && !QUIET) info('backend tidak mengembalikan alamat — pakai WALLET_ADDRESS untuk memantau');
+      } catch (e) {
+        if (!QUIET) info(`GET /user tidak tersedia (${e.status || e.code}) — pakai WALLET_ADDRESS`);
+      }
+    }
+
+    if (!address) {
+      console.log('');
+      warn('alamat wallet belum terbaca script');
+      console.log(dim('  Aplikasi menyimpan alamat + kunci di perangkat (embedded wallet),'));
+      console.log(dim('  jadi backend tidak selalu membagikannya ke klien lain.'));
+      console.log(dim('  Isi manual di .env supaya bisa dipantau:'));
+      console.log(dim('    WALLET_ADDRESS=0x...   (alamat yang kamu tautkan)'));
+      return;
+    }
+
+    console.log(`  ${dim('alamat   ')} ${bold(address)} ${dim('· ' + source)}`);
+    try {
+      const bal = await nativeBalance(ENV.SONEIUM_RPC, address);
+      console.log(`  ${dim('soneium  ')} ${bold(bal.toFixed(6))} ETH ${dim('(chain 1868, read-only)')}`);
+    } catch (e) {
+      warn(`gagal baca saldo Soneium: ${e.message}`);
+    }
+    console.log('');
+    console.log(dim('  Read-only: script tidak memegang private key dan tidak menandatangani transaksi.'));
+  },
+
   async debug() {
     const st = loadState();
     console.log(`${dim('api        ')} ${ENV.API_URL}`);
@@ -510,6 +617,8 @@ async function main() {
       ['referral <KODE>', 'pasang kode referral (mis. AGEFWD37)'],
       ['gm', 'kirim misi harian GM (sekali per hari)'],
       ['auto', 'loop: GM harian + pantau poin'],
+      ['missions --auto', 'kerjakan misi yang bisa lewat API (GM)'],
+      ['wallet', 'alamat tertaut + saldo Soneium (read-only)'],
       ['liquidity', 'posisi likuiditas (read-only)'],
       ['swap', 'penjelasan kenapa swap tidak bisa dari script'],
       ['debug', 'tes backend + token'],
