@@ -51,7 +51,27 @@ milik Dynamic (diawali `eyJ`). Tempel apa adanya.
 | `points` | poin akun |
 | `missions` | daftar misi |
 | `referral <KODE>` | pasang kode undangan, mis. `AGEFWD37` |
+| `gm` | kirim misi harian GM (sekali per hari, `--force` untuk paksa) |
+| `auto` | loop: GM harian + pantau poin |
+| `liquidity` | posisi likuiditas (read-only) |
+| `swap` | penjelasan batasan swap |
 | `debug` | tes backend + token |
+
+## GM harian
+
+```bash
+node startale.js gm      # kirim sekali, ditandai per tanggal
+node startale.js auto    # cek tiap POLL_SECONDS, kirim saat ganti hari
+```
+
+Tanggal mengikuti `GM_TZ_OFFSET` (default 7 = WIB) dan disimpan di `.startale.json`,
+jadi tidak dobel walau script dijalankan berkali-kali atau di-restart.
+
+## Swap & likuiditas
+
+`swap` **tidak** dieksekusi dari script: server Startale tidak punya endpoint swap, rutenya
+on-chain (Uniswap v4 — `poolManager` + Universal Router), dan tanda tangan dibuat signer
+embedded wallet di aplikasi. `liquidity` hanya membaca posisi via `GET /liquidity-position`.
 
 ## Catatan penting
 

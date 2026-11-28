@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.0.3';
+const VERSION = '1.1.0';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -45,6 +45,9 @@ const ENV = {
   EMAIL: (process.env.EMAIL || '').trim(),
   TOKEN: (process.env.TOKEN || '').trim(),
   REFERRAL_CODE: (process.env.REFERRAL_CODE || '').trim(),
+  GM_TZ_OFFSET: Number(process.env.GM_TZ_OFFSET ?? 0),   // jam offset dari UTC (0 = UTC, 7 = WIB)
+  POLL_SECONDS: Number(process.env.POLL_SECONDS || 3600),
+  MAX_ROUNDS: Number(process.env.MAX_ROUNDS || 0),
   STATE_FILE: process.env.STATE_FILE || '.startale.json',
 };
 
@@ -203,6 +206,26 @@ async function probeBackend(token) {
   return { status: r.status, json: r.json, text: r.text };
 }
 
+// ─────────────────────────────────────── misi harian ───────────────────────────────────────
+/** tanggal "hari ini" menurut offset zona waktu, dipakai supaya GM tidak dobel */
+function dayKey(offsetHours = 0) {
+  const d = new Date(Date.now() + offsetHours * 3600_000);
+  return d.toISOString().slice(0, 10);
+}
+
+function gmStatus() {
+  const st = loadState();
+  const today = dayKey(ENV.GM_TZ_OFFSET);
+  return { today, last: st.lastGmDay || '', done: st.lastGmDay === today, count: st.gmCount || 0 };
+}
+
+async function sendGm() {
+  const res = await api('POST', '/mission/daily-gm/progress');
+  const st = loadState();
+  saveState({ lastGmDay: dayKey(ENV.GM_TZ_OFFSET), gmCount: (st.gmCount || 0) + 1, lastGmAt: new Date().toISOString() });
+  return res;
+}
+
 // ─────────────────────────────────────── commands ───────────────────────────────────────
 const cmds = {
   async login() {
@@ -324,6 +347,89 @@ const cmds = {
     ]), ['l', 'l', 'r']);
   },
 
+  async gm() {
+    const g = gmStatus();
+    if (g.done && !process.argv.includes('--force')) {
+      ok(`GM hari ini sudah dikirim ${dim('(' + g.today + ')')} · total ${g.count}×`);
+      return;
+    }
+    const res = await sendGm();
+    if (JSON_OUT) return console.log(JSON.stringify(res, null, 2));
+    ok(`GM terkirim untuk ${bold(g.today)}`);
+    render(res);
+  },
+
+  async auto() {
+    console.log(dim(
+      `mode auto · GM harian (zona UTC${ENV.GM_TZ_OFFSET >= 0 ? '+' : ''}${ENV.GM_TZ_OFFSET}) · ` +
+      `cek tiap ${Math.round(ENV.POLL_SECONDS / 60)} menit`,
+    ));
+    let round = 0;
+    for (;;) {
+      round += 1;
+      try {
+        const g = gmStatus();
+        if (!g.done) {
+          await sendGm();
+          ok(`${new Date().toISOString().slice(11, 19)} · GM terkirim untuk ${g.today} ${dim('(total ' + (g.count + 1) + '×)')}`);
+        } else if (!QUIET) {
+          console.log(dim(`${new Date().toISOString().slice(11, 19)} · GM ${g.today} sudah · menunggu hari berikutnya`));
+        }
+        try {
+          const pts = await api('GET', '/points');
+          if (!QUIET) console.log(dim(`  poin: ${typeof pts === 'object' ? JSON.stringify(pts).slice(0, 90) : pts}`));
+        } catch (e) {
+          if (!QUIET) warn(`poin dilewati: ${e.code}`);
+        }
+      } catch (e) {
+        if (e.status === 401) { fail('token ditolak — ambil token Dynamic baru: node startale.js token'); break; }
+        warn(`putaran ${round}: ${e.code || ''} ${e.message}`);
+      }
+      if (ENV.MAX_ROUNDS && round >= ENV.MAX_ROUNDS) break;
+      const wait = ENV.POLL_SECONDS * 1000 * (0.9 + Math.random() * 0.2);
+      if (!QUIET) console.log(dim(`menunggu ${Math.round(wait / 60000)} menit…`));
+      await sleep(wait);
+    }
+  },
+
+  async liquidity() {
+    const params = posArgs().slice(1);
+    const qs = params.length ? '?' + params.join('&') : '';
+    try {
+      const data = await api('GET', '/liquidity-position' + qs);
+      if (JSON_OUT) return console.log(JSON.stringify(data, null, 2));
+      const list = Array.isArray(data) ? data : data?.positions || data?.items || [];
+      if (!Array.isArray(list) || !list.length) return info('tidak ada posisi likuiditas' + (qs ? ` untuk ${qs}` : ''));
+      console.log('');
+      table(['POOL', 'TOKEN', 'NILAI USD', 'STATUS'], list.slice(0, 15).map((p) => [
+        String(p.poolId || p.pool || p.id || '-').slice(0, 18),
+        String(p.tokenSymbol || p.symbol || '-').slice(0, 12),
+        String(p.valueUsd ?? p.liquidityPoolSizeUsd ?? '-'),
+        p.inRange === true ? green('in range') : p.inRange === false ? yellow('out of range') : '-',
+      ]), ['l', 'l', 'r', 'l']);
+    } catch (e) {
+      if (e.status === 404) return warn('endpoint likuiditas tidak tersedia untuk akun ini');
+      throw e;
+    }
+  },
+
+  async swap() {
+    console.log('');
+    console.log(`${bold('swap')} — ${yellow('tidak bisa dieksekusi dari script')}`);
+    console.log('');
+    console.log(dim('  Alasan:'));
+    console.log(dim('  • server Startale tidak punya endpoint swap; pertukaran terjadi on-chain'));
+    console.log(dim('  • rute memakai Uniswap v4 (poolManager + Universal Router)'));
+    console.log(dim('  • tanda tangan dibuat signer embedded wallet di aplikasi — bukan di server'));
+    console.log('');
+    console.log(dim('  Yang bisa dibantu script:'));
+    console.log(dim('  • node startale.js liquidity   → posisi likuiditas (read-only)'));
+    console.log(dim('  • node startale.js points      → poin & agregat'));
+    console.log('');
+    console.log(dim('  Untuk swap: buka aplikasi → Swap. Script tidak akan memalsukan transaksi.'));
+    process.exitCode = 2;
+  },
+
   async referral() {
     const code = posArgs()[1] || ENV.REFERRAL_CODE;
     if (!code) return warn('contoh: node startale.js referral AGEFWD37');
@@ -394,7 +500,7 @@ async function main() {
   if (!fn) {
     console.log(`${bold('startale.js')} ${dim('v' + VERSION)}`);
     console.log('');
-    console.log(table(['PERINTAH', 'KETERANGAN'], [
+    table(['PERINTAH', 'KETERANGAN'], [
       ['login', 'email + kode OTP (Privy passwordless)'],
       ['token <jwt>', 'pakai access token Dynamic dari browser'],
       ['whoami', 'isi token yang tersimpan'],
@@ -402,12 +508,23 @@ async function main() {
       ['points', 'poin akun'],
       ['missions', 'daftar misi'],
       ['referral <KODE>', 'pasang kode referral (mis. AGEFWD37)'],
+      ['gm', 'kirim misi harian GM (sekali per hari)'],
+      ['auto', 'loop: GM harian + pantau poin'],
+      ['liquidity', 'posisi likuiditas (read-only)'],
+      ['swap', 'penjelasan kenapa swap tidak bisa dari script'],
       ['debug', 'tes backend + token'],
-    ], ['l', 'l']));
+    ], ['l', 'l']);
     console.log(`\n${dim('contoh:')} node startale.js login`);
     process.exitCode = 1;
     return;
   }
+  const needsAuth = ['points', 'missions', 'gm', 'auto', 'liquidity', 'referral'];
+  if (needsAuth.includes(cmd) && !(loadState().token || ENV.TOKEN)) {
+    warn('belum ada token — ambil token Dynamic dari browser lalu: node startale.js token');
+    process.exitCode = 1;
+    return;
+  }
+
   await fn();
 }
 
