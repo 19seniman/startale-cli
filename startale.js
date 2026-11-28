@@ -12,7 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.4.1';
+const VERSION = '1.5.0';
 const QUIET = process.argv.includes('--quiet') || process.argv.includes('-q');
 const JSON_OUT = process.argv.includes('--json');
 const NO_COLOR = !!process.env.NO_COLOR || !process.stdout.isTTY;
@@ -49,7 +49,7 @@ const ENV = {
   WALLET_ADDRESS: (process.env.WALLET_ADDRESS || '').trim(),
   PRIVATE_KEY: (process.env.PRIVATE_KEY || '').trim(),
   SONEIUM_RPC: process.env.SONEIUM_RPC || 'https://rpc.soneium.org',
-  POLL_SECONDS: Number(process.env.POLL_SECONDS || 3600),
+  POLL_SECONDS: Number(process.env.POLL_SECONDS || 86400),
   MAX_ROUNDS: Number(process.env.MAX_ROUNDS || 0),
   STATE_FILE: process.env.STATE_FILE || '.startale.json',
 };
@@ -222,9 +222,16 @@ async function probeBackend(token) {
 
 // ─────────────────────────────────────── misi harian ───────────────────────────────────────
 /** tanggal "hari ini" menurut offset zona waktu, dipakai supaya GM tidak dobel */
-function dayKey(offsetHours = 0) {
-  const d = new Date(Date.now() + offsetHours * 3600_000);
+function dayKey(offsetHours = 0, ts = Date.now()) {
+  const d = new Date(ts + offsetHours * 3600_000);
   return d.toISOString().slice(0, 10);
+}
+
+/** sisa waktu sampai pergantian hari berikutnya (menurut GM_TZ_OFFSET) */
+function msUntilNextDay(offsetHours = 0) {
+  const now = Date.now() + offsetHours * 3600_000;
+  const next = Math.floor(now / 86_400_000) * 86_400_000 + 86_400_000;
+  return next - now;
 }
 
 function gmStatus() {
@@ -601,7 +608,7 @@ const cmds = {
   async auto() {
     console.log(dim(
       `mode auto · GM harian (zona UTC${ENV.GM_TZ_OFFSET >= 0 ? '+' : ''}${ENV.GM_TZ_OFFSET}) · ` +
-      `cek tiap ${Math.round(ENV.POLL_SECONDS / 60)} menit`,
+      (ENV.POLL_SECONDS === 86400 ? 'sekali per 24 jam, tepat setelah ganti hari' : `cek tiap ${Math.round(ENV.POLL_SECONDS / 60)} menit`),
     ));
     let round = 0;
     for (;;) {
@@ -625,8 +632,15 @@ const cmds = {
         warn(`putaran ${round}: ${e.code || ''} ${e.message}`);
       }
       if (ENV.MAX_ROUNDS && round >= ENV.MAX_ROUNDS) break;
-      const wait = ENV.POLL_SECONDS * 1000 * (0.9 + Math.random() * 0.2);
-      if (!QUIET) console.log(dim(`menunggu ${Math.round(wait / 60000)} menit…`));
+
+      // jadwal berikutnya: tepat setelah pergantian hari (default 24 jam sekali).
+      // POLL_SECONDS bisa dipakai untuk memaksa interval lain.
+      const wait = ENV.POLL_SECONDS === 86400
+        ? msUntilNextDay(ENV.GM_TZ_OFFSET) + 60_000 + Math.random() * 120_000
+        : ENV.POLL_SECONDS * 1000 * (0.9 + Math.random() * 0.2);
+      const h = Math.floor(wait / 3_600_000);
+      const m = Math.round((wait % 3_600_000) / 60_000);
+      if (!QUIET) console.log(dim(`tidur ${h > 0 ? h + ' jam ' : ''}${m} menit — GM berikutnya ${dayKey(ENV.GM_TZ_OFFSET, Date.now() + wait)}`));
       await sleep(wait);
     }
   },
@@ -761,7 +775,7 @@ const cmds = {
   async auto() {
     console.log(dim(
       `mode auto · GM harian (zona UTC${ENV.GM_TZ_OFFSET >= 0 ? '+' : ''}${ENV.GM_TZ_OFFSET}) · ` +
-      `cek tiap ${Math.round(ENV.POLL_SECONDS / 60)} menit`,
+      (ENV.POLL_SECONDS === 86400 ? 'sekali per 24 jam, tepat setelah ganti hari' : `cek tiap ${Math.round(ENV.POLL_SECONDS / 60)} menit`),
     ));
     let round = 0;
     for (;;) {
@@ -785,8 +799,15 @@ const cmds = {
         warn(`putaran ${round}: ${e.code || ''} ${e.message}`);
       }
       if (ENV.MAX_ROUNDS && round >= ENV.MAX_ROUNDS) break;
-      const wait = ENV.POLL_SECONDS * 1000 * (0.9 + Math.random() * 0.2);
-      if (!QUIET) console.log(dim(`menunggu ${Math.round(wait / 60000)} menit…`));
+
+      // jadwal berikutnya: tepat setelah pergantian hari (default 24 jam sekali).
+      // POLL_SECONDS bisa dipakai untuk memaksa interval lain.
+      const wait = ENV.POLL_SECONDS === 86400
+        ? msUntilNextDay(ENV.GM_TZ_OFFSET) + 60_000 + Math.random() * 120_000
+        : ENV.POLL_SECONDS * 1000 * (0.9 + Math.random() * 0.2);
+      const h = Math.floor(wait / 3_600_000);
+      const m = Math.round((wait % 3_600_000) / 60_000);
+      if (!QUIET) console.log(dim(`tidur ${h > 0 ? h + ' jam ' : ''}${m} menit — GM berikutnya ${dayKey(ENV.GM_TZ_OFFSET, Date.now() + wait)}`));
       await sleep(wait);
     }
   },
@@ -815,7 +836,7 @@ const cmds = {
   async auto() {
     console.log(dim(
       `mode auto · GM harian (zona UTC${ENV.GM_TZ_OFFSET >= 0 ? '+' : ''}${ENV.GM_TZ_OFFSET}) · ` +
-      `cek tiap ${Math.round(ENV.POLL_SECONDS / 60)} menit`,
+      (ENV.POLL_SECONDS === 86400 ? 'sekali per 24 jam, tepat setelah ganti hari' : `cek tiap ${Math.round(ENV.POLL_SECONDS / 60)} menit`),
     ));
     let round = 0;
     for (;;) {
@@ -839,8 +860,15 @@ const cmds = {
         warn(`putaran ${round}: ${e.code || ''} ${e.message}`);
       }
       if (ENV.MAX_ROUNDS && round >= ENV.MAX_ROUNDS) break;
-      const wait = ENV.POLL_SECONDS * 1000 * (0.9 + Math.random() * 0.2);
-      if (!QUIET) console.log(dim(`menunggu ${Math.round(wait / 60000)} menit…`));
+
+      // jadwal berikutnya: tepat setelah pergantian hari (default 24 jam sekali).
+      // POLL_SECONDS bisa dipakai untuk memaksa interval lain.
+      const wait = ENV.POLL_SECONDS === 86400
+        ? msUntilNextDay(ENV.GM_TZ_OFFSET) + 60_000 + Math.random() * 120_000
+        : ENV.POLL_SECONDS * 1000 * (0.9 + Math.random() * 0.2);
+      const h = Math.floor(wait / 3_600_000);
+      const m = Math.round((wait % 3_600_000) / 60_000);
+      if (!QUIET) console.log(dim(`tidur ${h > 0 ? h + ' jam ' : ''}${m} menit — GM berikutnya ${dayKey(ENV.GM_TZ_OFFSET, Date.now() + wait)}`));
       await sleep(wait);
     }
   },

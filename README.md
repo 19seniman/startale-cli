@@ -63,8 +63,18 @@ milik Dynamic (diawali `eyJ`). Tempel apa adanya.
 
 ```bash
 node startale.js gm      # kirim sekali, ditandai per tanggal
-node startale.js auto    # cek tiap POLL_SECONDS, kirim saat ganti hari
+node startale.js auto    # kirim sekali tiap 24 jam, tepat setelah ganti hari
 ```
+
+```
+mode auto · GM harian (zona UTC+7) · sekali per 24 jam, tepat setelah ganti hari
+✔ 21:12:04 · GM terkirim untuk 2026-11-28 (total 4×)
+tidur 2 jam 47 menit — GM berikutnya 2026-11-29
+```
+
+Script tidak memakai interval tetap: setelah mengirim, dia menghitung sisa waktu sampai
+pergantian hari menurut `GM_TZ_OFFSET`, lalu tidur sampai saat itu (+1 menit acak).
+Kalau `POLL_SECONDS` diisi selain `86400`, interval itu yang dipakai.
 
 Tanggal mengikuti `GM_TZ_OFFSET` (default 7 = WIB) dan disimpan di `.startale.json`,
 jadi tidak dobel walau script dijalankan berkali-kali atau di-restart.
